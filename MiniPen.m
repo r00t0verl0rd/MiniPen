@@ -131,7 +131,7 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     IOHIDManagerRef manager;
     CGEventSourceRef eventSource;
     BOOL attached, enabled, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure, inProximity;
-    unsigned threshold, strokeThreshold, pressure, curve, sideBits;
+    unsigned threshold, strokeHold, pressure, curve, sideBits;
     double pressureAnchors[3], pressureTable[PEN_PRESSURE_MAX+1];
     PenAction buttonOne, buttonTwo, heldMouse;
     BOOL suppressTip, sideArmed;
@@ -306,7 +306,6 @@ static const int64_t PenDeviceID=0x377056a;
     }
 }
 - (CGPoint)pointForSample:(PenSample)sample {
-    /* Keep fractional coordinates through the screen mapping. */
     PenPoint pos=pen_map(mapping,sample.x,sample.y);
     return CGPointMake(targetBounds.origin.x+screenWidth*pos.x,
                        targetBounds.origin.y+screenHeight*pos.y);
@@ -336,11 +335,11 @@ static const int64_t PenDeviceID=0x377056a;
         [self send:kCGEventLeftMouseUp point:lastPoint sample:smoother.raw];
         pressed=NO;
     }
-    [self flushMotion];
+    if (motionTimer || motionQueue.count) [self flushMotion];
 }
 - (void)postSide:(PenAction)action phase:(unsigned)phase point:(CGPoint)point {
-    BOOL left=action==PenActionLeft, right=action==PenActionRight;
-    CGMouseButton button=left?kCGMouseButtonLeft:right?kCGMouseButtonRight:kCGMouseButtonCenter;
+    CGMouseButton button=action==PenActionLeft?kCGMouseButtonLeft:
+        action==PenActionRight?kCGMouseButtonRight:kCGMouseButtonCenter;
     static const CGEventType types[][3]={
         {kCGEventLeftMouseDown,kCGEventLeftMouseDragged,kCGEventLeftMouseUp},
         {kCGEventRightMouseDown,kCGEventRightMouseDragged,kCGEventRightMouseUp},
@@ -376,11 +375,8 @@ static const int64_t PenDeviceID=0x377056a;
     size_t count=decode_pen_report(rid,bytes,(size_t)len,samples);
     if (!count) return;
     ++packetCount; sampleCount+=count;
-    // Read the clock once per report. The live meter shares it; no UI timer.
     BOOL visible=window.isVisible && !window.isMiniaturized;
-    if ((enabled && permissionPost && targetValid) || visible) {
-        reportTime=monotonicSeconds();
-    }
+    if ((enabled && permissionPost && targetValid) || visible) reportTime=monotonicSeconds();
     BOOL wasActive=lastPacket!=0, wasPressed=pressed;
     unsigned oldPressure=pressure;
     for (size_t i=0;i<count;i++) [self processPen:samples[i]];
@@ -394,7 +390,7 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (void)processPen:(Pen)p {
     attached=YES;
-    pressure=p.near?p.pressure:0;
+    pressure=p.pressure;
     if (!enabled || !permissionPost || !p.near || !targetValid) {
         if (pressed || inProximity || watchdogTimer) [self releasePen];
         return;
@@ -402,7 +398,7 @@ static const int64_t PenDeviceID=0x377056a;
     lastPacket=reportTime;
     if (!watchdogTimer) watchdogTimer=repeatTimer(self,@selector(watchdog:),.25,.025);
     PenSample sample={p.x,p.y,p.pressure};
-    BOOL down=tip_down(p,pressed?strokeThreshold:threshold,pressed);
+    BOOL down=p.pressure >= (pressed?strokeHold:threshold);
     unsigned bits=p.buttons;
     if (!bits) sideArmed=YES;
     unsigned active=sideArmed?bits:0;
@@ -416,7 +412,7 @@ static const int64_t PenDeviceID=0x377056a;
         // Stationary samples still advance EMA; raw mode skips exact duplicates.
         if (smoother.strength>0) [self postSegment:pen_smooth_next(&smoother,sample)];
         else if (!pen_same(smoother.raw,sample)) {
-            smoother.raw=smoother.filtered=smoother.output=sample;
+            smoother.raw=sample;
             lastPoint=[self pointForSample:sample];
             [self send:kCGEventLeftMouseDragged point:lastPoint sample:sample];
         }
@@ -441,9 +437,8 @@ static const int64_t PenDeviceID=0x377056a;
     }
     if (!sideChanged && !down && !pressed && hoverValid && pen_same(sample,hoverSample)) return;
     [self proximity:YES point:pt];
-    // Continuing tip strokes returned above; button transitions finish the tip.
     if (down) {
-        strokeThreshold=threshold;
+        strokeHold=pen_tip_hold(threshold);
         pen_smooth_begin(&smoother,sample,smoothing);
         [self send:kCGEventMouseMoved point:pt sample:sample];
         [self send:kCGEventLeftMouseDown point:pt sample:sample];

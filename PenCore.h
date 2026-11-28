@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <math.h>
 
-typedef struct { unsigned x,y,pressure; bool near, down; unsigned buttons; } Pen;
+typedef struct { uint16_t x,y,pressure; bool near; uint8_t buttons; } Pen;
 /* Keep persisted IDs for mouse actions; old keyboard IDs 3–6 are invalid. */
 typedef enum { PenActionNone=0, PenActionRight=1, PenActionMiddle=2, PenActionLeft=7 } PenAction;
 static inline PenAction pen_action_from_pref(long value) {
@@ -34,10 +34,11 @@ static inline bool decode_pen_frame(const uint8_t *b, Pen *p) {
     p->x=b[1]|((unsigned)b[2]<<8);
     p->y=b[3]|((unsigned)b[4]<<8);
     p->pressure=b[5]|((unsigned)b[6]<<8);
-    if (p->near && (p->x>15200 || p->y>9500 || p->pressure>4095)) return false;
-    p->buttons=p->near?((b[0]>>1)&3u):0;
-    if (!p->near) p->pressure=0;
-    p->down=p->near && p->pressure>0;
+    if (!p->near) { p->pressure=0; p->buttons=0; }
+    else {
+        if (p->x>15200 || p->y>9500 || p->pressure>4095) return false;
+        p->buttons=(b[0]>>1)&3u;
+    }
     return true;
 }
 static inline size_t decode_pen_report(unsigned id, const uint8_t *b, size_t n,
@@ -126,9 +127,6 @@ static inline unsigned pen_tip_hold(unsigned threshold) {
     unsigned cutoff=threshold*3/5;
     return cutoff?cutoff:1;
 }
-static inline bool tip_down(Pen p, unsigned threshold, bool held) {
-    return p.near && p.pressure>0 && p.pressure >= (held?pen_tip_hold(threshold):threshold);
-}
 
 /* Strength controls both spatial low-pass filtering and corner rounding.
  * No look-ahead: the current hardware sample is processed immediately.
@@ -153,8 +151,8 @@ static inline PenSegment pen_smooth_next(PenSmoother *s, PenSample p) {
         s->raw=s->filtered=s->output=p;
         return seg;
     }
-    PenSample next=pen_lerp(s->filtered,p,s->alpha);
-    next.pressure=p.pressure;
+    PenSample f=s->filtered;
+    PenSample next={f.x+(p.x-f.x)*s->alpha,f.y+(p.y-f.y)*s->alpha,p.pressure};
     PenSegment seg={s->output,s->filtered,pen_lerp(next,s->filtered,s->rounding)};
     s->raw=p; s->filtered=next; s->output=seg.end;
     return seg;

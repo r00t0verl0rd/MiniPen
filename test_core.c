@@ -10,11 +10,15 @@ static bool decode_pen(unsigned id,const uint8_t *b,size_t n,Pen *p) {
 static PenPoint map_pen(double x,double y,double w,double h,bool aspect,bool rotate) {
     return pen_map(pen_mapping(w,h,aspect,rotate),x,y);
 }
+static bool tip_down(Pen p, unsigned threshold, bool held) {
+    return p.near && p.pressure>0 && p.pressure >= (held?pen_tip_hold(threshold):threshold);
+}
 int main(void) {
+    _Static_assert(sizeof(Pen)==8,"Compact HID sample");
     Pen p;
     const uint8_t sample[]={0x81,0xe1,0x8a,0x1c,0x25,0x0e,0x60,0x07,0x06};
     assert(decode_pen(0x81,sample,sizeof sample,&p));
-    assert(p.x==7306 && p.y==3621 && p.pressure==1888 && p.near && p.down);
+    assert(p.x==7306 && p.y==3621 && p.pressure==1888 && p.near && tip_down(p,1,false));
     assert(decode_pen(0x81,sample+1,sizeof sample-1,&p) && p.x==7306);
     assert(!decode_pen(0x80,sample,sizeof sample,&p));
     assert(!decode_pen(0x81,sample,3,&p));
@@ -26,7 +30,7 @@ int main(void) {
     }
     Pen batch[4];
     assert(decode_pen_report(0x81,report,sizeof report,batch)==4);
-    for (unsigned i=0;i<4;i++) assert(batch[i].x==10+i && batch[i].y==20+i && batch[i].pressure==30+i && batch[i].down);
+    for (unsigned i=0;i<4;i++) assert(batch[i].x==10+i && batch[i].y==20+i && batch[i].pressure==30+i && tip_down(batch[i],1,false));
     assert(decode_pen_report(0x81,report+1,45,batch)==4);
     uint8_t padded[360]={0};
     for (unsigned i=0;i<45;i++) padded[i]=report[i+1];
@@ -34,7 +38,7 @@ int main(void) {
     report[9]=0; // invalid middle frame: skip it, not the rest
     assert(decode_pen_report(0x81,report,46,batch)==3 && batch[1].x==12);
     report[25]=0x80; // valid proximity-out frame at end
-    assert(decode_pen_report(0x81,report,46,batch)==3 && !batch[2].near && !batch[2].down);
+    assert(decode_pen_report(0x81,report,46,batch)==3 && !batch[2].near && !tip_down(batch[2],1,false));
     report[9]=0xe1; report[10]=0xff; report[11]=0xff; // invalid X
     assert(decode_pen_report(0x81,report,46,batch)==3);
     assert(decode_pen_report(0x81,report,9,batch)==1);
@@ -56,7 +60,17 @@ int main(void) {
         p.pressure=hold-1; assert(!tip_down(p,v,true));
         p.near=false; p.pressure=4095; assert(!tip_down(p,v,true));
     }
-    p.near=true; p.pressure=60;
+    // Cached hold threshold and direct pressure comparison match the original gate.
+    p.near=true;
+    for (unsigned v=1;v<=PEN_TIP_MAX;v++) {
+        unsigned hold=pen_tip_hold(v);
+        for (unsigned raw=0;raw<=PEN_PRESSURE_MAX;raw++) {
+            p.pressure=raw;
+            assert((raw>=v)==tip_down(p,v,false));
+            assert((raw>=hold)==tip_down(p,v,true));
+        }
+    }
+    p.pressure=60;
     assert(!tip_down(p,100,false) && tip_down(p,100,true));
     p.pressure=59; assert(!tip_down(p,100,true));
     PenPoint q=map_pen(0,0,1920,1080,false,false); assert(q.x==0 && q.y==0);
@@ -175,11 +189,14 @@ int main(void) {
     }
     assert(clamp01(NAN)==0 && clamp01(-1)==0 && clamp01(2)==1 && clamp01(.5)==.5);
     uint8_t frame[8]={0xe0,10,0,20,0,0,0,0};
-    assert(decode_pen_frame(frame,&p) && p.buttons==0 && !p.down);
-    frame[0]=0xe2; assert(decode_pen_frame(frame,&p) && p.buttons==1 && !p.down);
+    assert(decode_pen_frame(frame,&p) && p.buttons==0 && !tip_down(p,1,false));
+    frame[0]=0xe2; assert(decode_pen_frame(frame,&p) && p.buttons==1 && !tip_down(p,1,false));
     frame[0]=0xe4; assert(decode_pen_frame(frame,&p) && p.buttons==2);
-    frame[0]=0xe7; frame[5]=20; assert(decode_pen_frame(frame,&p) && p.buttons==3 && p.down);
-    frame[0]=0x86; assert(decode_pen_frame(frame,&p) && p.buttons==0 && !p.near);
+    frame[0]=0xe7; frame[5]=20; assert(decode_pen_frame(frame,&p) && p.buttons==3 && tip_down(p,1,false));
+    frame[0]=0x86; assert(decode_pen_frame(frame,&p) && p.buttons==0 && !p.near && p.pressure==0);
+    frame[1]=frame[2]=frame[3]=frame[4]=frame[5]=frame[6]=0xff;
+    assert(decode_pen_frame(frame,&p) && p.x==65535 && p.y==65535 && p.pressure==0 && !p.near);
+    frame[0]=0xe0; assert(!decode_pen_frame(frame,&p));
     assert(pen_action_from_pref(0)==PenActionNone);
     assert(pen_action_from_pref(1)==PenActionRight);
     assert(pen_action_from_pref(2)==PenActionMiddle);
