@@ -113,6 +113,12 @@ static inline void pen_pressure_table(double table[PEN_PRESSURE_MAX+1],
 static inline double pen_pressure_lookup(const double table[PEN_PRESSURE_MAX+1], unsigned raw) {
     return table[raw<=PEN_PRESSURE_MAX?raw:PEN_PRESSURE_MAX];
 }
+/* UI only: approach target without overshoot, then settle exactly.
+ * The time-based step remains stable when a run-loop frame is late. */
+static inline double pen_meter_step(double current, double target, double dt) {
+    double next=current+(target-current)*dt/(dt+.025);
+    return fabs(target-next)<=1.0?target:next;
+}
 /* UI-only cubic scale: more slider travel for light contact, same raw range. */
 static inline unsigned pen_tip_from_slider(double position) {
     double t=clamp01(position);

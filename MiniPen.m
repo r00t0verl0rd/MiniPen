@@ -35,15 +35,26 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     return [s.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
 }
 
-/* A direct, non-animated meter: no interpolation or display timer. */
+/* Raw diagnostics use direct values; visual meters share one on-demand clock. */
 @interface PenPressureMeter : NSView
 @property(nonatomic) unsigned value;
+- (void)target:(unsigned)value;
+- (BOOL)advance:(double)dt;
 @end
-@implementation PenPressureMeter
+@implementation PenPressureMeter {
+    double _displayed;
+}
+@synthesize value=_value;
 - (void)setValue:(unsigned)value {
-    if (_value==value) return;
-    _value=value;
+    if (_value==value && _displayed==value) return;
+    _value=value; _displayed=value; self.needsDisplay=YES;
+}
+- (void)target:(unsigned)value { _value=value; }
+- (BOOL)advance:(double)dt {
+    if (_displayed==_value) return NO;
+    _displayed=pen_meter_step(_displayed,_value,dt);
     self.needsDisplay=YES;
+    return _displayed!=_value;
 }
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
@@ -51,12 +62,47 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     CGFloat radius=track.size.height*.5;
     NSBezierPath *path=[NSBezierPath bezierPathWithRoundedRect:track xRadius:radius yRadius:radius];
     [NSColor.quaternaryLabelColor setFill]; [path fill];
-    if (!_value) return;
+    if (!_displayed) return;
     [NSGraphicsContext saveGraphicsState];
     [path addClip];
     [NSColor.controlAccentColor setFill];
-    NSRectFill(NSMakeRect(0,0,track.size.width*_value/PEN_PRESSURE_MAX,track.size.height));
+    NSRectFill(NSMakeRect(0,0,track.size.width*_displayed/PEN_PRESSURE_MAX,track.size.height));
     [NSGraphicsContext restoreGraphicsState];
+}
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; self.needsDisplay=YES; }
+@end
+
+/* Preview uses the same lookup table as the final calibrated curve. */
+@interface PenCurveView : NSView
+- (void)showTable:(const double *)table;
+@end
+@implementation PenCurveView {
+    double _points[129];
+}
+- (void)showTable:(const double *)table {
+    for (unsigned i=0;i<=128;i++) _points[i]=table[i*PEN_PRESSURE_MAX/128];
+    self.needsDisplay=YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    NSRect rect=NSInsetRect(self.bounds,2,2);
+    [NSColor.separatorColor setStroke];
+    NSBezierPath *grid=[NSBezierPath bezierPath]; grid.lineWidth=.5;
+    for (unsigned i=0;i<=4;i++) {
+        CGFloat x=NSMinX(rect)+NSWidth(rect)*i/4, y=NSMinY(rect)+NSHeight(rect)*i/4;
+        [grid moveToPoint:NSMakePoint(x,NSMinY(rect))]; [grid lineToPoint:NSMakePoint(x,NSMaxY(rect))];
+        [grid moveToPoint:NSMakePoint(NSMinX(rect),y)]; [grid lineToPoint:NSMakePoint(NSMaxX(rect),y)];
+    }
+    [grid stroke];
+    NSBezierPath *diagonal=[NSBezierPath bezierPath]; CGFloat dash[]={4,4};
+    [diagonal setLineDash:dash count:2 phase:0];
+    [diagonal moveToPoint:rect.origin]; [diagonal lineToPoint:NSMakePoint(NSMaxX(rect),NSMaxY(rect))];
+    [NSColor.secondaryLabelColor setStroke]; [diagonal stroke];
+    NSBezierPath *curve=[NSBezierPath bezierPath]; curve.lineWidth=2;
+    [curve moveToPoint:rect.origin];
+    for (unsigned i=1;i<=128;i++)
+        [curve lineToPoint:NSMakePoint(NSMinX(rect)+NSWidth(rect)*i/128,NSMinY(rect)+NSHeight(rect)*_points[i])];
+    [NSColor.controlAccentColor setStroke]; [curve stroke];
 }
 - (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; self.needsDisplay=YES; }
 @end
@@ -177,7 +223,11 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     NSSlider *tipSlider, *smoothSlider;
     NSStepper *tipStepper;
     NSTextField *tipHint, *livePressureLabel;
-    PenPressureMeter *livePressureBar;
+    PenPressureMeter *livePressureBar, *previewBar;
+    PenCurveView *curveGraph;
+    NSTextField *previewLabel;
+    double previewTable[PEN_PRESSURE_MAX+1], meterTime;
+    NSTimer *meterTimer;
     NSString *meterState;
     NSTextField *smoothValue, *diagnosticLabel;
     NSTextField *tipValue, *statusLabel, *permissionLabel, *pressureLabel;
@@ -194,6 +244,8 @@ static CGDirectDisplayID screenID(NSScreen *s) {
 - (void)updateMapping;
 - (void)updatePressureMeter;
 - (void)syncCurveEditor;
+- (void)rebuildCurvePreview;
+- (void)stopMeter;
 - (void)changePressure:(id)sender;
 - (void)syncTip;
 - (void)updateTipLabels;
@@ -384,7 +436,7 @@ static const int64_t PenDeviceID=0x377056a;
         if (visible) lastMeterUpdate=reportTime;
         [self refreshStatus];
     } else if (visible && (wasPressed!=pressed || (oldPressure!=0 && pressure==0) ||
-                           reportTime-lastMeterUpdate>=1.0/30.0)) {
+                           (!meterTimer && oldPressure!=pressure) || reportTime-lastMeterUpdate>=1.0/60.0)) {
         lastMeterUpdate=reportTime; [self updatePressureMeter];
     }
 }
@@ -507,10 +559,39 @@ static const int64_t PenDeviceID=0x377056a;
     NSString *state=pressed?@"Касание":!enabled?@"Пауза":!permissionPost?@"Нет доступа":
         pressure==0?@"Нет касания":pressure<threshold?@"Ниже порога":@"Без штриха";
     unsigned mapped=(unsigned)lround(PEN_PRESSURE_MAX*pen_pressure_lookup(pressureTable,pressure));
-    if (livePressureBar.value==mapped && meterState==state) return;
-    livePressureBar.value=mapped;
-    livePressureLabel.stringValue=[NSString stringWithFormat:@"%@ · %u / %u",state,mapped,PEN_PRESSURE_MAX];
-    meterState=state;
+    BOOL changed=livePressureBar.value!=mapped;
+    if (changed || meterState!=state) {
+        [livePressureBar target:mapped];
+        livePressureLabel.stringValue=[NSString stringWithFormat:@"%@ · %u / %u",state,mapped,PEN_PRESSURE_MAX];
+        meterState=state;
+    }
+    if (curvePopover.shown) {
+        unsigned preview=(unsigned)lround(PEN_PRESSURE_MAX*pen_pressure_lookup(previewTable,pressure));
+        if (previewBar.value!=preview) {
+            [previewBar target:preview];
+            previewLabel.stringValue=[NSString stringWithFormat:@"Предпросмотр: %u / %u",preview,PEN_PRESSURE_MAX];
+            changed=YES;
+        }
+    }
+    if (changed && !meterTimer) {
+        meterTime=monotonicSeconds();
+        meterTimer=repeatTimer(self,@selector(animateMeters:),1.0/60.0,.002);
+    }
+}
+- (void)stopMeter {
+    [meterTimer invalidate]; meterTimer=nil;
+    // Snap on hiding, so reopening never resumes stale animation.
+    livePressureBar.value=livePressureBar.value;
+    previewBar.value=previewBar.value;
+}
+- (void)animateMeters:(NSTimer *)sender {
+    (void)sender;
+    if (!window.isVisible || window.isMiniaturized) { [self stopMeter]; return; }
+    [self updatePressureMeter];
+    double now=monotonicSeconds(), dt=now-meterTime; meterTime=now;
+    BOOL moving=[livePressureBar advance:dt];
+    if (curvePopover.shown) moving=[previewBar advance:dt] || moving;
+    if (!moving) [self stopMeter];
 }
 - (void)refreshPermissionLabel {
     if (!diagnosticPopover.shown) return;
@@ -682,35 +763,49 @@ static const int64_t PenDeviceID=0x377056a;
     if (curve!=nextCurve) { curve=nextCurve; pen_pressure_table(pressureTable,curve,pressureAnchors); [d setInteger:curve forKey:@"Curve"]; }
     curveMenu.enabled=nativePressure; [self refreshStatus];
 }
+- (void)rebuildCurvePreview {
+    double anchors[3];
+    for (unsigned i=0;i<3;i++) anchors[i]=curveSliders[i].doubleValue/100;
+    pen_pressure_table(previewTable,PEN_CURVE_CUSTOM,anchors);
+    [curveGraph showTable:previewTable];
+    [self updatePressureMeter];
+}
 - (void)syncCurveEditor {
     for (unsigned i=0;i<3;i++)
-        curveValues[i].stringValue=[NSString stringWithFormat:@"%ld%%",(long)curveSliders[i].integerValue];
+        curveValues[i].stringValue=[NSString stringWithFormat:@"%.1f%%",curveSliders[i].doubleValue];
+    [self rebuildCurvePreview];
 }
 - (void)editCurve:(id)sender {
     (void)sender;
     [diagnosticPopover close];
-    for (unsigned i=0;i<3;i++) curveSliders[i].integerValue=(NSInteger)lround(pressureAnchors[i]*100);
+    for (unsigned i=0;i<3;i++) curveSliders[i].doubleValue=pressureAnchors[i]*100;
     [self syncCurveEditor];
+    unsigned initial=(unsigned)lround(PEN_PRESSURE_MAX*pen_pressure_lookup(previewTable,pressure));
+    previewBar.value=initial;
+    previewLabel.stringValue=[NSString stringWithFormat:@"Предпросмотр: %u / %u",initial,PEN_PRESSURE_MAX];
     [curvePopover showRelativeToRect:curveButton.bounds ofView:curveButton preferredEdge:NSRectEdgeMaxY];
+    [self updatePressureMeter];
 }
 - (void)adjustCurve:(NSSlider *)sender {
     NSInteger i=sender.tag;
-    NSInteger lo=i>0?curveSliders[i-1].integerValue:0;
-    NSInteger hi=i<2?curveSliders[i+1].integerValue:100;
-    sender.integerValue=MAX(lo,MIN(hi,sender.integerValue));
-    curveValues[i].stringValue=[NSString stringWithFormat:@"%ld%%",(long)sender.integerValue];
+    double lo=i>0?curveSliders[i-1].doubleValue:0;
+    double hi=i<2?curveSliders[i+1].doubleValue:100;
+    double value=MAX(lo,MIN(hi,round(sender.doubleValue*10)/10));
+    sender.doubleValue=value;
+    curveValues[i].stringValue=[NSString stringWithFormat:@"%.1f%%",value];
+    [self rebuildCurvePreview];
 }
 - (void)resetCurveEditor:(id)sender {
     (void)sender;
-    for (unsigned i=0;i<3;i++) curveSliders[i].integerValue=25*(i+1);
+    for (unsigned i=0;i<3;i++) curveSliders[i].doubleValue=25*(i+1);
     [self syncCurveEditor];
 }
 - (void)applyCurve:(id)sender {
     (void)sender; [self releasePen];
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     for (unsigned i=0;i<3;i++) {
-        pressureAnchors[i]=curveSliders[i].integerValue/100.0;
-        [d setInteger:curveSliders[i].integerValue forKey:PressureKeys[i]];
+        pressureAnchors[i]=curveSliders[i].doubleValue/100.0;
+        [d setDouble:curveSliders[i].doubleValue forKey:PressureKeys[i]];
     }
     curve=PEN_CURVE_CUSTOM; [d setInteger:curve forKey:@"Curve"];
     pen_pressure_table(pressureTable,curve,pressureAnchors); [curveMenu selectItemAtIndex:curve];
@@ -885,21 +980,26 @@ static const int64_t PenDeviceID=0x377056a;
     livePressureBar=[self meter:NSMakeRect(18,28,489,12) label:@"Давление после выбранной кривой"
         tooltip:@"Предпросмотр кривой; при отключённой передаче давления это значение не отправляется редактору. Исходные данные — в диагностике." parent:pen];
 
-    curvePopover=[self popoverWidth:430 height:208];
+    curvePopover=[self popoverWidth:430 height:382];
     NSView *cv=curvePopover.contentViewController.view;
-    NSTextField *ct=[self label:@"Калибровка давления" frame:NSMakeRect(16,174,398,22) parent:cv];
+    NSTextField *ct=[self label:@"Калибровка давления" frame:NSMakeRect(16,348,398,22) parent:cv];
     ct.font=[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
-    NSTextField *ch=[self label:@"Выходное давление при 25%, 50% и 75% входного." frame:NSMakeRect(16,151,398,18) parent:cv];
+    NSTextField *ch=[self label:@"Выходное давление при 25%, 50% и 75% входного." frame:NSMakeRect(16,325,398,18) parent:cv];
     ch.font=[NSFont systemFontOfSize:11]; ch.textColor=NSColor.secondaryLabelColor;
     NSArray<NSString *> *names=@[@"Лёгкое (25%)",@"Среднее (50%)",@"Сильное (75%)"];
     for (unsigned i=0;i<3;i++) {
-        CGFloat y=119-31*i;
+        CGFloat y=293-31*i;
         [self label:names[i] frame:NSMakeRect(16,y,126,20) parent:cv];
-        NSSlider *sl=[self slider:NSMakeRect(145,y-4,212,27) min:0 max:100 action:@selector(adjustCurve:) parent:cv];
+        NSSlider *sl=[self slider:NSMakeRect(145,y-4,192,27) min:0 max:100 action:@selector(adjustCurve:) parent:cv];
         sl.tag=i; [sl setAccessibilityLabel:names[i]]; curveSliders[i]=sl;
-        curveValues[i]=[self label:@"" frame:NSMakeRect(363,y,51,20) parent:cv];
+        curveValues[i]=[self label:@"" frame:NSMakeRect(343,y,71,20) parent:cv];
         curveValues[i].alignment=NSTextAlignmentRight;
     }
+    curveGraph=[[PenCurveView alloc] initWithFrame:NSMakeRect(16,91,398,128)];
+    [curveGraph setAccessibilityLabel:@"График кривой давления"]; [cv addSubview:curveGraph];
+    previewLabel=[self label:@"Предпросмотр: 0 / 4095" frame:NSMakeRect(16,65,398,20) parent:cv];
+    previewLabel.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    previewBar=[self meter:NSMakeRect(16,48,398,12) label:@"Предпросмотр давления" tooltip:@"Пробная кривая, не отправляется в редактор до применения." parent:cv];
     [self button:@"Линейная" frame:NSMakeRect(12,10,110,30) action:@selector(resetCurveEditor:) parent:cv];
     [self button:@"Применить" frame:NSMakeRect(302,10,114,30) action:@selector(applyCurve:) parent:cv];
 
@@ -956,8 +1056,10 @@ static const int64_t PenDeviceID=0x377056a;
     (void)n; [uiTimer invalidate]; uiTimer=nil;
 }
 - (void)windowWillClose:(NSNotification *)n {
-    [curvePopover close]; [diagnosticPopover close]; [self popoverDidClose:n];
+    [self stopMeter]; [curvePopover close]; [diagnosticPopover close]; [self popoverDidClose:n];
 }
+- (void)windowDidMiniaturize:(NSNotification *)n { (void)n; [self stopMeter]; }
+- (void)windowDidDeminiaturize:(NSNotification *)n { (void)n; [self refreshStatus]; }
 - (void)makeMenu {
     statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSImage *img=[NSImage imageWithSystemSymbolName:@"pencil.tip" accessibilityDescription:@"MiniPen"];
@@ -984,7 +1086,7 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag { (void)app; (void)flag; [self showSettings:nil]; return YES; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { (void)sender; return NO; }
-- (void)applicationWillTerminate:(NSNotification *)n { (void)n; [permissionTimer invalidate]; [uiTimer invalidate]; [self stopHID]; if(eventSource) CFRelease(eventSource); [NSNotificationCenter.defaultCenter removeObserver:self]; }
+- (void)applicationWillTerminate:(NSNotification *)n { (void)n; [permissionTimer invalidate]; [uiTimer invalidate]; [self stopHID]; [self stopMeter]; if(eventSource) CFRelease(eventSource); [NSNotificationCenter.defaultCenter removeObserver:self]; }
 @end
 
 int main(void) {

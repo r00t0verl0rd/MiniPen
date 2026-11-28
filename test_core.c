@@ -187,6 +187,21 @@ int main(void) {
         unsigned expected=(unsigned)fmin(8,fmax(1,ceil(sqrt(error))));
         assert(pen_segment_steps(zero,control,zero,line,false,0)==expected);
     }
+    // Visual easing is monotone, bounded and reaches the exact target.
+    const double intervals[]={1.0/120,1.0/60,1.0/30,.25};
+    for (unsigned i=0;i<4;i++) {
+        double v=0;
+        for (unsigned j=0;j<240;j++) {
+            double next=pen_meter_step(v,4095,intervals[i]);
+            assert(next>=v && next<=4095); v=next;
+        }
+        assert(v==4095);
+        for (unsigned j=0;j<240;j++) {
+            double next=pen_meter_step(v,0,intervals[i]);
+            assert(next<=v && next>=0); v=next;
+        }
+        assert(v==0);
+    }
     assert(clamp01(NAN)==0 && clamp01(-1)==0 && clamp01(2)==1 && clamp01(.5)==.5);
     uint8_t frame[8]={0xe0,10,0,20,0,0,0,0};
     assert(decode_pen_frame(frame,&p) && p.buttons==0 && !tip_down(p,1,false));
