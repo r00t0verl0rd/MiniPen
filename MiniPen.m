@@ -1,7 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <IOKit/hid/IOHIDManager.h>
-#import <ColorSync/ColorSync.h>
 #import "PenCore.h"
 
 static NSString *const MainScreenKey = @"main";
@@ -22,6 +21,9 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     unsigned threshold, pressure, curve;
     CGPoint lastPoint;
     PenSmoother smoother;
+    PenMapping mapping;
+    PenSample hoverSample;
+    BOOL hoverValid;
     double smoothing;
     CFAbsoluteTime lastPacket;
     NSString *selected;
@@ -37,7 +39,8 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     NSProgressIndicator *pressureBar;
     NSStatusItem *statusItem;
     NSMenuItem *pauseItem;
-    NSTimer *timer;
+    NSTimer *permissionTimer, *watchdogTimer, *uiTimer;
+    NSString *shownState;
 }
 - (void)receive:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len;
 - (void)deviceAttached;
@@ -94,22 +97,30 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (CGPoint)pointForSample:(PenSample)sample {
     /* Keep fractional coordinates through the screen mapping. */
-    PenPoint pos=map_pen(sample.x,sample.y,targetBounds.size.width,targetBounds.size.height,aspect,rotate);
+    PenPoint pos=pen_map(mapping,sample.x,sample.y);
     return CGPointMake(targetBounds.origin.x+(targetBounds.size.width-1)*pos.x,
                        targetBounds.origin.y+(targetBounds.size.height-1)*pos.y);
 }
 - (void)postSegment:(PenSegment)seg {
-    CGPoint a=[self pointForSample:seg.start], b=[self pointForSample:seg.control], c=[self pointForSample:seg.end];
-    double length=hypot(b.x-a.x,b.y-a.y)+hypot(c.x-b.x,c.y-b.y);
-    // Bound event work per HID report; target roughly 4 screen points apart.
-    unsigned steps=(unsigned)fmin(16.0,fmax(1.0,ceil(length/4.0)));
+    if (pen_same(seg.start,seg.control) && pen_same(seg.control,seg.end)) return;
+    // Use unclipped screen-scaled curvature so crossing a cropped edge
+    // cannot hide a bend. Offsets and rotation signs cancel in the error.
+    double sx=mapping.sx*(targetBounds.size.width-1);
+    double sy=mapping.sy*(targetBounds.size.height-1);
+    PenPoint a={seg.start.x*sx,seg.start.y*sy};
+    PenPoint b={seg.control.x*sx,seg.control.y*sy};
+    PenPoint c={seg.end.x*sx,seg.end.y*sy};
+    unsigned steps=pen_segment_steps(a,b,c,seg,nativePressure);
+    double inv=1.0/steps;
     for (unsigned i=1;i<=steps;i++) {
-        PenSample sample=pen_segment_at(seg,(double)i/steps);
+        PenSample sample=i==steps?seg.end:pen_segment_at(seg,i*inv);
         lastPoint=[self pointForSample:sample];
         [self send:kCGEventLeftMouseDragged point:lastPoint sample:sample];
     }
 }
 - (void)releasePen {
+    [watchdogTimer invalidate]; watchdogTimer=nil;
+    hoverValid=NO; lastPacket=0;
     if (pressed) {
         if (smoother.strength>0) {
             PenSegment tail=pen_smooth_finish(&smoother);
@@ -127,13 +138,21 @@ static const int64_t PenDeviceID=0x377056a;
     Pen p;
     if (!decode_pen(rid,bytes,(size_t)len,&p)) return;
     attached=YES;
-    lastPacket=CFAbsoluteTimeGetCurrent();
     pressure=p.near?p.pressure:0;
-    if (!enabled || !permissionPost || !p.near || CGRectIsEmpty(targetBounds)) { [self releasePen]; return; }
+    if (!enabled || !permissionPost || !p.near || CGRectIsEmpty(targetBounds)) {
+        if (pressed || inProximity || watchdogTimer) [self releasePen];
+        return;
+    }
+    lastPacket=CFAbsoluteTimeGetCurrent();
+    if (!watchdogTimer) {
+        watchdogTimer=[NSTimer timerWithTimeInterval:.25 target:self selector:@selector(watchdog:) userInfo:nil repeats:YES];
+        [NSRunLoop.mainRunLoop addTimer:watchdogTimer forMode:NSRunLoopCommonModes];
+    }
     PenSample sample={p.x,p.y,p.pressure};
+    BOOL down=tip_down(p,threshold,pressed);
+    if (!down && !pressed && hoverValid && pen_same(sample,hoverSample)) return;
     CGPoint pt=[self pointForSample:sample];
     [self proximity:YES point:pt];
-    BOOL down=tip_down(p,threshold,pressed);
     if (down && !pressed) {
         // Snapshot the setting for this stroke so slider changes never jump mid-line.
         pen_smooth_begin(&smoother,sample,smoothing);
@@ -143,7 +162,7 @@ static const int64_t PenDeviceID=0x377056a;
     } else if (down) {
         if (smoother.strength>0) {
             [self postSegment:pen_smooth_next(&smoother,sample)];
-        } else {
+        } else if (!pen_same(smoother.raw,sample)) {
             smoother.raw=sample;
             [self send:kCGEventLeftMouseDragged point:pt sample:sample];
             lastPoint=pt;
@@ -162,6 +181,7 @@ static const int64_t PenDeviceID=0x377056a;
         lastPoint=pt;
     }
     pressed=down;
+    hoverValid=!down; if (hoverValid) hoverSample=sample;
 }
 - (void)stopHID {
     [self releasePen]; attached=NO; pressure=0; lastPacket=0;
@@ -195,22 +215,42 @@ static const int64_t PenDeviceID=0x377056a;
     else if (!enabled) { state=@"Планшет подключён · пауза"; color=NSColor.systemOrangeColor; }
     else if (lastPacket==0) { state=@"Планшет найден · поднесите перо"; color=NSColor.secondaryLabelColor; }
     else { state=@"Планшет подключён · активно"; color=NSColor.systemGreenColor; }
-    statusLabel.stringValue=state; statusLabel.textColor=color;
+    if (![shownState isEqualToString:state]) {
+        shownState=state;
+        statusItem.button.toolTip=[NSString stringWithFormat:@"MiniPen — %@",state];
+    }
+    NSString *pause=enabled?@"Приостановить перо":@"Включить перо";
+    if (![pauseItem.title isEqualToString:pause]) pauseItem.title=pause;
+    if (!window.isVisible) return;
+    if (![statusLabel.stringValue isEqualToString:state]) {
+        statusLabel.stringValue=state; statusLabel.textColor=color;
+    }
+    // This text changes only when permissions change.
+    if (pressureBar.doubleValue!=pressure) {
+        pressureBar.doubleValue=pressure;
+        pressureLabel.stringValue=[NSString stringWithFormat:@"%u / 4095",pressure];
+    }
+}
+- (void)refreshPermissionLabel {
+    if (!window.isVisible) return;
     permissionLabel.stringValue=[NSString stringWithFormat:@"Курсор: %@  ·  Ввод: %@",permissionPost?@"разрешён":@"нет доступа",permissionListen?@"разрешён":@"проверьте доступ"];
-    pauseItem.title=enabled?@"Приостановить перо":@"Включить перо";
-    statusItem.button.toolTip=[NSString stringWithFormat:@"MiniPen — %@",state];
-    pressureBar.doubleValue=pressure;
-    pressureLabel.stringValue=[NSString stringWithFormat:@"%u / 4095",pressure];
+}
+- (void)watchdog:(NSTimer *)sender {
+    (void)sender;
+    if (CFAbsoluteTimeGetCurrent()-lastPacket>0.6) {
+        [self releasePen]; pressure=0; lastPacket=0; [self refreshStatus];
+    }
 }
 - (void)poll:(NSTimer *)sender {
     (void)sender;
-    if (CFAbsoluteTimeGetCurrent()-lastPacket>0.6) { [self releasePen]; pressure=0; }
     BOOL oldListen=permissionListen, oldPost=permissionPost;
     permissionPost=CGPreflightPostEventAccess(); permissionListen=CGPreflightListenEventAccess();
     if (oldPost && !permissionPost) [self releasePen];
     if (!oldListen && permissionListen && !attached) [self startHID];
+    if (oldListen!=permissionListen || oldPost!=permissionPost) [self refreshPermissionLabel];
     [self refreshStatus];
 }
+- (void)updateUI:(NSTimer *)sender { (void)sender; [self refreshStatus]; }
 - (void)resolveTarget {
     [self releasePen]; targetDisplay=CGMainDisplayID();
     for (NSScreen *s in NSScreen.screens) {
@@ -218,6 +258,7 @@ static const int64_t PenDeviceID=0x377056a;
         if ([selected isEqualToString:screenKey(d)]) { targetDisplay=d; break; }
     }
     targetBounds=CGDisplayBounds(targetDisplay);
+    mapping=pen_mapping(targetBounds.size.width,targetBounds.size.height,aspect,rotate);
 }
 - (void)refreshScreens {
     [screens removeAllItems];
@@ -269,7 +310,7 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)changeScreen:(id)sender { (void)sender; selected=screens.selectedItem.representedObject ?: MainScreenKey; [self resolveTarget]; [self savePrefs]; }
 - (void)changeEnabled:(id)sender { (void)sender; enabled=enableBox.state==NSControlStateValueOn; [self releasePen]; [self savePrefs]; [self refreshStatus]; }
 - (void)toggleEnabled:(id)sender { (void)sender; enabled=!enabled; [self releasePen]; [self savePrefs]; [self syncControls]; }
-- (void)changeMapping:(id)sender { (void)sender; [self releasePen]; aspect=aspectBox.state==NSControlStateValueOn; rotate=rotateBox.state==NSControlStateValueOn; [self savePrefs]; }
+- (void)changeMapping:(id)sender { (void)sender; [self releasePen]; aspect=aspectBox.state==NSControlStateValueOn; rotate=rotateBox.state==NSControlStateValueOn; mapping=pen_mapping(targetBounds.size.width,targetBounds.size.height,aspect,rotate); [self savePrefs]; }
 - (void)changeTip:(id)sender { (void)sender; threshold=(unsigned)tipSlider.integerValue; tipValue.stringValue=[NSString stringWithFormat:@"%u",threshold]; [self savePrefs]; }
 - (void)changeSmoothing:(id)sender { (void)sender; smoothing=clamp01(smoothSlider.doubleValue/100); smoothValue.stringValue=[NSString stringWithFormat:@"%.0f%%",smoothing*100]; [self savePrefs]; }
 - (void)changePressure:(id)sender { (void)sender; [self releasePen]; nativePressure=nativeBox.state==NSControlStateValueOn; curve=(unsigned)MAX(0,curveMenu.indexOfSelectedItem); [self savePrefs]; [self syncControls]; }
@@ -278,7 +319,7 @@ static const int64_t PenDeviceID=0x377056a;
     (void)sender;
     if (!CGPreflightPostEventAccess()) CGRequestPostEventAccess();
     if (!CGPreflightListenEventAccess()) CGRequestListenEventAccess();
-    [self poll:nil];
+    [self poll:nil]; [self refreshPermissionLabel];
     NSAlert *alert=[[NSAlert alloc] init]; alert.messageText=@"Разрешения MiniPen";
     alert.informativeText=@"System Settings → Privacy & Security. Разрешите MiniPen управление курсором (Device Control and Data Access / Accessibility) и, если нужно, Input Monitoring. После изменений полностью закройте MiniPen и откройте его снова.";
     [alert addButtonWithTitle:@"OK"]; [alert beginSheetModalForWindow:window completionHandler:nil];
@@ -326,7 +367,18 @@ static const int64_t PenDeviceID=0x377056a;
     NSTextField *foot=[self label:@"MiniPen 0.3 · Bluetooth · Закрытие окна не останавливает перо." frame:NSMakeRect(23,13,456,17) parent:v]; foot.font=[NSFont systemFontOfSize:11]; foot.textColor=NSColor.secondaryLabelColor;
     [window center];
 }
-- (void)showSettings:(id)sender { (void)sender; [NSApp activateIgnoringOtherApps:YES]; [window makeKeyAndOrderFront:nil]; }
+- (void)showSettings:(id)sender {
+    (void)sender; [NSApp activateIgnoringOtherApps:YES]; [window makeKeyAndOrderFront:nil];
+    [self poll:nil]; [self refreshPermissionLabel]; [self refreshStatus];
+    if (!uiTimer) {
+        uiTimer=[NSTimer timerWithTimeInterval:.25 target:self selector:@selector(updateUI:) userInfo:nil repeats:YES];
+        uiTimer.tolerance=.05;
+        [NSRunLoop.mainRunLoop addTimer:uiTimer forMode:NSRunLoopCommonModes];
+    }
+}
+- (void)windowWillClose:(NSNotification *)n {
+    (void)n; [uiTimer invalidate]; uiTimer=nil;
+}
 - (void)makeMenu {
     statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSImage *img=[NSImage imageWithSystemSymbolName:@"pencil.tip" accessibilityDescription:@"MiniPen"];
@@ -346,13 +398,14 @@ static const int64_t PenDeviceID=0x377056a;
     [self makeWindow]; [self makeMenu]; [self syncControls]; [self refreshScreens];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [self startHID];
-    timer=[NSTimer timerWithTimeInterval:0.25 target:self selector:@selector(poll:) userInfo:nil repeats:YES];
-    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+    permissionTimer=[NSTimer timerWithTimeInterval:2.0 target:self selector:@selector(poll:) userInfo:nil repeats:YES];
+    permissionTimer.tolerance=.25;
+    [NSRunLoop.mainRunLoop addTimer:permissionTimer forMode:NSRunLoopCommonModes];
     [self showSettings:nil];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag { (void)app; (void)flag; [self showSettings:nil]; return YES; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { (void)sender; return NO; }
-- (void)applicationWillTerminate:(NSNotification *)n { (void)n; [timer invalidate]; [self stopHID]; if(eventSource) CFRelease(eventSource); [NSNotificationCenter.defaultCenter removeObserver:self]; }
+- (void)applicationWillTerminate:(NSNotification *)n { (void)n; [permissionTimer invalidate]; [uiTimer invalidate]; [self stopHID]; if(eventSource) CFRelease(eventSource); [NSNotificationCenter.defaultCenter removeObserver:self]; }
 @end
 
 int main(void) {

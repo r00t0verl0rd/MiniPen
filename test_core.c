@@ -44,5 +44,20 @@ int main(void) {
     seg=pen_smooth_finish(&s); assert(seg.start.x==seg.end.x && seg.start.y==seg.end.y);
     pen_smooth_begin(&s,a,.55);
     seg=pen_smooth_next(&s,b); assert(close_to(seg.end.x,72.5));
+    PenMapping map=pen_mapping(1920,1080,true,true);
+    q=pen_map(map,7600,4750); assert(close_to(q.x,.5)&&close_to(q.y,.5));
+    q=pen_map(map,0,0); assert(close_to(q.x,1)&&close_to(q.y,1));
+    q=pen_map(map,15200,9500); assert(close_to(q.x,0)&&close_to(q.y,0));
+    assert(pen_same(a,a) && !pen_same(a,b));
+    PenSegment line={a,{50,0,200},b};
+    PenPoint pa={0,0},pb={50,0},pc={100,0};
+    assert(pen_segment_steps(pa,pb,pc,line,true)==1);
+    pb=(PenPoint){50,8};
+    assert(pen_segment_steps(pa,pb,pc,line,true)==3);
+    pb=(PenPoint){50,1000};
+    assert(pen_segment_steps(pa,pb,pc,line,true)==8);
+    pb=(PenPoint){50,0}; line.control.pressure=500;
+    assert(pen_segment_steps(pa,pb,pc,line,false)==1);
+    assert(pen_segment_steps(pa,pb,pc,line,true)==4);
     puts("Core tests passed"); return 0;
 }

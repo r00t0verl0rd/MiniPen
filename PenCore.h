@@ -28,15 +28,25 @@ static inline double shaped_pressure(unsigned raw, unsigned curve) {
     return n;
 }
 typedef struct { double x,y; } PenPoint;
-static inline PenPoint map_pen(double x, double y, double w, double h, bool aspect, bool rotate) {
-    double aw=15200.0, ah=9500.0;
-    double px=rotate ? aw-x : x, py=rotate ? ah-y : y;
+/* Compute mapping only when the screen or settings change. */
+typedef struct { double sx,sy,ox,oy; } PenMapping;
+static inline PenMapping pen_mapping(double w, double h, bool aspect, bool rotate) {
+    const double aw=15200.0, ah=9500.0;
     double cw=aw, ch=ah;
     if (aspect && w>0 && h>0) {
         double ratio=w/h;
         if (aw/ah>ratio) cw=ah*ratio; else ch=aw/ratio;
     }
-    return (PenPoint){clamp01((px-(aw-cw)/2)/cw),clamp01((py-(ah-ch)/2)/ch)};
+    double dx=1.0/cw, dy=1.0/ch;
+    return (PenMapping){rotate?-dx:dx,rotate?-dy:dy,
+        (rotate?aw:0.0)*dx-(aw-cw)*.5*dx,
+        (rotate?ah:0.0)*dy-(ah-ch)*.5*dy};
+}
+static inline PenPoint pen_map(PenMapping m, double x, double y) {
+    return (PenPoint){clamp01(x*m.sx+m.ox),clamp01(y*m.sy+m.oy)};
+}
+static inline PenPoint map_pen(double x, double y, double w, double h, bool aspect, bool rotate) {
+    return pen_map(pen_mapping(w,h,aspect,rotate),x,y);
 }
 static inline bool tip_down(Pen p, unsigned threshold, bool held) {
     if (!p.near || p.pressure==0) return false;
@@ -70,5 +80,23 @@ static inline PenSegment pen_smooth_finish(PenSmoother *s) {
 static inline PenSample pen_segment_at(PenSegment seg, double t) {
     return pen_lerp(pen_lerp(seg.start,seg.control,t),
                     pen_lerp(seg.control,seg.end,t),t);
+}
+static inline bool pen_same(PenSample a, PenSample b) {
+    return a.x==b.x && a.y==b.y && a.pressure==b.pressure;
+}
+/* For a quadratic curve the maximum deviation from a chord is
+ * |start - 2*control + end| / (4*n*n) per coordinate.
+ * Bound error to 0.5 screen point per axis and 16 raw pressure units,
+ * unless the hard cap of eight events is reached. */
+static inline unsigned pen_segment_steps(PenPoint a, PenPoint b, PenPoint c,
+                                         PenSegment seg, bool native_pressure) {
+    double error=fmax(fabs((a.x-b.x)+(c.x-b.x)),
+                      fabs((a.y-b.y)+(c.y-b.y)))*.5;
+    if (native_pressure)
+        error=fmax(error,fabs((seg.start.pressure-seg.control.pressure)+
+                              (seg.end.pressure-seg.control.pressure))/64.0);
+    if (error<=1.0) return 1;
+    if (error>=64.0) return 8;
+    return (unsigned)ceil(sqrt(error));
 }
 #endif

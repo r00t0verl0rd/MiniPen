@@ -10,8 +10,8 @@ app="$stage/MiniPen.app"
 mkdir -p "$app/Contents/MacOS"
 cp Info.plist "$app/Contents/Info.plist"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
-xcrun clang -arch arm64 -fobjc-arc -mmacosx-version-min=12.0 -O2 -Wall -Wextra MiniPen.m \
-  -framework Cocoa -framework IOKit -framework ApplicationServices -framework ColorSync \
+xcrun clang -arch "$(uname -m)" -fobjc-arc -mmacosx-version-min=12.0 -O2 -Wall -Wextra MiniPen.m \
+  -framework Cocoa -framework IOKit -framework ApplicationServices -Wl,-dead_strip \
   -o "$app/Contents/MacOS/MiniPen"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict "$app"
