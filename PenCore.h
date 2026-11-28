@@ -82,10 +82,23 @@ static inline PenMapping pen_mapping(double w, double h, bool aspect, bool rotat
 static inline PenPoint pen_map(PenMapping m, double x, double y) {
     return (PenPoint){clamp01(x*m.sx+m.ox),clamp01(y*m.sy+m.oy)};
 }
+enum { PEN_TIP_MAX=1024, PEN_PRESSURE_MAX=4095 };
+/* UI-only cubic scale: more slider travel for light contact, same raw range. */
+static inline unsigned pen_tip_from_slider(double position) {
+    double t=clamp01(position);
+    return 1u+(unsigned)lround((PEN_TIP_MAX-1)*t*t*t);
+}
+static inline double pen_tip_to_slider(unsigned threshold) {
+    return cbrt(clamp01(((double)threshold-1)/(PEN_TIP_MAX-1)));
+}
+/* Hysteresis: a stroke starts at threshold, and remains held down to 60%.
+ * Zero pressure and leaving proximity always release the tip. */
+static inline unsigned pen_tip_hold(unsigned threshold) {
+    unsigned cutoff=threshold*3/5;
+    return cutoff?cutoff:1;
+}
 static inline bool tip_down(Pen p, unsigned threshold, bool held) {
-    if (!p.near || p.pressure==0) return false;
-    unsigned cutoff=held ? (threshold*3)/4 : threshold;
-    return p.pressure >= (cutoff ? cutoff : 1);
+    return p.near && p.pressure>0 && p.pressure >= (held?pen_tip_hold(threshold):threshold);
 }
 
 /* Strength controls both spatial low-pass filtering and corner rounding.

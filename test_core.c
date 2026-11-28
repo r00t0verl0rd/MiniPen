@@ -43,6 +43,22 @@ int main(void) {
     assert(tip_down(p,1,false)); assert(tip_down(p,1024,false));
     p.pressure=100; assert(!tip_down(p,120,false)); assert(tip_down(p,120,true));
     p.pressure=0; assert(!tip_down(p,1,true));
+    assert(pen_tip_from_slider(0)==1 && pen_tip_from_slider(1)==PEN_TIP_MAX);
+    assert(pen_tip_from_slider(-1)==1 && pen_tip_from_slider(2)==PEN_TIP_MAX);
+    assert(pen_tip_from_slider(.25)==17 && pen_tip_from_slider(.5)==129);
+    for (unsigned v=1;v<=PEN_TIP_MAX;v++) {
+        assert(pen_tip_from_slider(pen_tip_to_slider(v))==v);
+        unsigned hold=pen_tip_hold(v);
+        assert(hold>=1 && hold<=v);
+        p.near=true; p.pressure=v-1; assert(!tip_down(p,v,false));
+        p.pressure=v; assert(tip_down(p,v,false));
+        p.pressure=hold; assert(tip_down(p,v,true));
+        p.pressure=hold-1; assert(!tip_down(p,v,true));
+        p.near=false; p.pressure=4095; assert(!tip_down(p,v,true));
+    }
+    p.near=true; p.pressure=60;
+    assert(!tip_down(p,100,false) && tip_down(p,100,true));
+    p.pressure=59; assert(!tip_down(p,100,true));
     PenPoint q=map_pen(0,0,1920,1080,false,false); assert(q.x==0 && q.y==0);
     q=map_pen(15200,9500,1920,1080,false,false); assert(q.x==1 && q.y==1);
     q=map_pen(0,0,1920,1080,false,true); assert(q.x==1 && q.y==1);

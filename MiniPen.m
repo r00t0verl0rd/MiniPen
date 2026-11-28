@@ -94,7 +94,7 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     IOHIDManagerRef manager;
     CGEventSourceRef eventSource;
     BOOL attached, enabled, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure, inProximity;
-    unsigned threshold, pressure, curve, sideBits;
+    unsigned threshold, strokeThreshold, pressure, curve, sideBits;
     PenAction buttonOne, buttonTwo, heldMouse;
     BOOL suppressTip, sideArmed;
     CGPoint sidePoint;
@@ -122,7 +122,7 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     BOOL postedPointValid;
     CGEventTimestamp postedTimestamp;
     double smoothing;
-    double lastPacket, reportTime;
+    double lastPacket, reportTime, lastPressureReport, lastMeterUpdate;
     NSString *selected;
     CGRect targetBounds;
     NSString *hidError;
@@ -134,6 +134,10 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     NSPopover *diagnosticPopover;
     NSButton *moreButton;
     NSSlider *tipSlider, *smoothSlider;
+    NSStepper *tipStepper;
+    NSTextField *tipHint, *livePressureLabel;
+    NSProgressIndicator *livePressureBar;
+    NSString *meterState;
     NSTextField *smoothValue, *diagnosticLabel;
     NSTextField *tipValue, *statusLabel, *permissionLabel, *pressureLabel;
     NSProgressIndicator *pressureBar;
@@ -147,6 +151,9 @@ static CGDirectDisplayID screenID(NSScreen *s) {
 - (void)syncProfile;
 - (void)updateDiagnostics;
 - (void)updateMapping;
+- (void)updatePressureMeter;
+- (void)syncTip;
+- (void)updateTipLabels;
 - (CGPoint)pointForSample:(PenSample)sample;
 - (void)deviceAttached;
 - (void)deviceRemoved;
@@ -331,11 +338,21 @@ static const int64_t PenDeviceID=0x377056a;
     size_t count=decode_pen_report(rid,bytes,(size_t)len,samples);
     if (!count) return;
     ++packetCount; sampleCount+=count;
-    // Timestamp once per report, not once per constituent sample.
-    if (enabled && permissionPost && targetValid) reportTime=monotonicSeconds();
-    BOOL wasActive=lastPacket!=0;
+    // Read the clock once per report. The live meter shares it; no UI timer.
+    BOOL visible=window.isVisible && !window.isMiniaturized;
+    if ((enabled && permissionPost && targetValid) || visible) {
+        reportTime=monotonicSeconds();
+        lastPressureReport=reportTime;
+    }
+    BOOL wasActive=lastPacket!=0, wasPressed=pressed;
+    unsigned oldPressure=pressure;
     for (size_t i=0;i<count;i++) [self processPen:samples[i]];
     if (wasActive!=(lastPacket!=0)) [self refreshStatus];
+    if (visible && (wasPressed!=pressed || (oldPressure!=0 && pressure==0) ||
+                    reportTime-lastMeterUpdate>=1.0/30.0)) {
+        lastMeterUpdate=reportTime;
+        [self updatePressureMeter];
+    }
 }
 - (void)processPen:(Pen)p {
     attached=YES;
@@ -347,7 +364,7 @@ static const int64_t PenDeviceID=0x377056a;
     lastPacket=reportTime;
     if (!watchdogTimer) watchdogTimer=repeatTimer(self,@selector(watchdog:),.25,.025);
     PenSample sample={p.x,p.y,p.pressure};
-    BOOL down=tip_down(p,threshold,pressed);
+    BOOL down=tip_down(p,pressed?strokeThreshold:threshold,pressed);
     unsigned bits=p.buttons;
     if (!bits) sideArmed=YES;
     unsigned active=sideArmed?bits:0;
@@ -388,6 +405,7 @@ static const int64_t PenDeviceID=0x377056a;
     [self proximity:YES point:pt];
     // Continuing tip strokes returned above; button transitions finish the tip.
     if (down) {
+        strokeThreshold=threshold;
         pen_smooth_begin(&smoother,sample,smoothing);
         [self send:kCGEventMouseMoved point:pt sample:sample];
         [self send:kCGEventLeftMouseDown point:pt sample:sample];
@@ -441,6 +459,7 @@ static const int64_t PenDeviceID=0x377056a;
     if (![statusLabel.stringValue isEqualToString:state]) {
         statusLabel.stringValue=state; statusLabel.textColor=color;
     }
+    [self updatePressureMeter];
     if (!diagnosticPopover.shown) return;
     static NSString *const buttonStates[]={@"Кнопки: 1 ○    2 ○",@"Кнопки: 1 ●    2 ○",@"Кнопки: 1 ○    2 ●",@"Кнопки: 1 ●    2 ●"};
     NSString *buttons=buttonStates[sideBits&3u];
@@ -449,6 +468,15 @@ static const int64_t PenDeviceID=0x377056a;
         pressureBar.doubleValue=pressure;
         pressureLabel.stringValue=[NSString stringWithFormat:@"%u / 4095",pressure];
     }
+}
+- (void)updatePressureMeter {
+    if (!window.isVisible || window.isMiniaturized) return;
+    NSString *state=pressed?@"Касание":!enabled?@"Пауза":!permissionPost?@"Нет доступа":
+        pressure==0?@"Нет касания":pressure<threshold?@"Ниже порога":@"Без штриха";
+    if (livePressureBar.doubleValue==pressure && [meterState isEqualToString:state]) return;
+    livePressureBar.doubleValue=pressure;
+    livePressureLabel.stringValue=[NSString stringWithFormat:@"%@ · %u / %u",state,pressure,PEN_PRESSURE_MAX];
+    meterState=state;
 }
 - (void)refreshPermissionLabel {
     if (!diagnosticPopover.shown) return;
@@ -467,6 +495,8 @@ static const int64_t PenDeviceID=0x377056a;
     if (oldPost && !permissionPost) [self releasePen];
     if (!oldListen && permissionListen && !attached) [self startHID];
     if (oldListen!=permissionListen || oldPost!=permissionPost) [self refreshPermissionLabel];
+    // Also expire the raw reading when paused or permission is missing.
+    if (pressure && !lastPacket && monotonicSeconds()-lastPressureReport>.6) pressure=0;
     [self refreshStatus];
     if (!uiTimer && window.isVisible) [self updateDiagnostics];
 }
@@ -549,7 +579,7 @@ static const int64_t PenDeviceID=0x377056a;
     rotateBox.state=rotate?NSControlStateValueOn:NSControlStateValueOff;
     nativeBox.state=nativePressure?NSControlStateValueOn:NSControlStateValueOff;
     [curveMenu selectItemAtIndex:curve]; curveMenu.enabled=nativePressure;
-    tipSlider.integerValue=threshold; tipValue.stringValue=[NSString stringWithFormat:@"%u",threshold];
+    [self syncTip];
     smoothSlider.doubleValue=smoothing*100; smoothValue.stringValue=[NSString stringWithFormat:@"%.0f%%",smoothing*100];
     [self refreshStatus];
 }
@@ -560,10 +590,22 @@ static const int64_t PenDeviceID=0x377056a;
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"Enabled"]; [self refreshStatus];
 }
 - (void)changeMapping:(id)sender { (void)sender; [self releasePen]; aspect=aspectBox.state==NSControlStateValueOn; rotate=rotateBox.state==NSControlStateValueOn; [self updateMapping]; NSUserDefaults *d=NSUserDefaults.standardUserDefaults; [d setBool:aspect forKey:@"Aspect"]; [d setBool:rotate forKey:@"Rotate"]; }
+- (void)syncTip {
+    tipSlider.doubleValue=pen_tip_to_slider(threshold);
+    [self updateTipLabels];
+}
+- (void)updateTipLabels {
+    tipStepper.integerValue=threshold;
+    tipValue.stringValue=[NSString stringWithFormat:@"%u",threshold];
+    tipHint.stringValue=[NSString stringWithFormat:@"Начало от %u · удержание от %u · со следующего штриха",threshold,pen_tip_hold(threshold)];
+}
 - (void)changeTip:(id)sender {
-    (void)sender;
-    unsigned value=(unsigned)tipSlider.integerValue; if (threshold==value) return;
-    threshold=value; tipValue.stringValue=[NSString stringWithFormat:@"%u",threshold];
+    unsigned value=sender==tipStepper?(unsigned)tipStepper.integerValue:pen_tip_from_slider(tipSlider.doubleValue);
+    if (threshold==value) return;
+    threshold=value;
+    // Do not snap the thumb while it is being dragged along the cubic scale.
+    if (sender==tipSlider) [self updateTipLabels]; else [self syncTip];
+    [self updatePressureMeter];
     [NSUserDefaults.standardUserDefaults setInteger:threshold forKey:@"Threshold"];
 }
 - (void)changeButtons:(id)sender {
@@ -682,7 +724,7 @@ static const int64_t PenDeviceID=0x377056a;
     return item;
 }
 - (void)makeWindow {
-    const CGFloat documentHeight=706, width=560;
+    const CGFloat documentHeight=772, width=560;
     CGFloat height=MIN(documentHeight,MAX(320.0,NSScreen.mainScreen.visibleFrame.size.height-50.0));
     window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,height) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
     window.title=@"MiniPen"; window.releasedWhenClosed=NO; window.delegate=self;
@@ -691,14 +733,14 @@ static const int64_t PenDeviceID=0x377056a;
     NSView *v=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,documentHeight)];
     scroll.documentView=v; window.contentView=scroll;
 
-    NSImageView *appIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(20,644,52,52)];
+    NSImageView *appIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(20,710,52,52)];
     appIcon.image=NSApp.applicationIconImage; appIcon.imageScaling=NSImageScaleProportionallyDown; [v addSubview:appIcon];
-    NSTextField *heading=[self label:@"MiniPen" frame:NSMakeRect(82,670,240,28) parent:v];
+    NSTextField *heading=[self label:@"MiniPen" frame:NSMakeRect(82,736,240,28) parent:v];
     heading.font=[NSFont systemFontOfSize:25 weight:NSFontWeightBold];
-    statusLabel=[self label:@"Ожидание планшета" frame:NSMakeRect(82,646,350,20) parent:v];
+    statusLabel=[self label:@"Ожидание планшета" frame:NSMakeRect(82,712,350,20) parent:v];
     statusLabel.font=[NSFont systemFontOfSize:12];
-    enableBox=[self toggle:@"Перо" frame:NSMakeRect(397,674,105,24) action:@selector(toggleEnabled:) parent:v];
-    moreButton=[self button:@"⋯" frame:NSMakeRect(503,670,39,30) action:@selector(showMore:) parent:v];
+    enableBox=[self toggle:@"Перо" frame:NSMakeRect(397,740,105,24) action:@selector(toggleEnabled:) parent:v];
+    moreButton=[self button:@"⋯" frame:NSMakeRect(503,736,39,30) action:@selector(showMore:) parent:v];
     moreButton.toolTip=@"Дополнительные настройки"; [moreButton setAccessibilityLabel:@"Дополнительные настройки"];
     NSMenu *more=[[NSMenu alloc] initWithTitle:@"Дополнительно"]; more.autoenablesItems=NO;
     directItem=[self menuItem:@"Минимум задержки" action:@selector(changeDelivery:) symbol:@"bolt" menu:more];
@@ -712,23 +754,38 @@ static const int64_t PenDeviceID=0x377056a;
     [self menuItem:@"О MiniPen" action:@selector(about:) symbol:@"info.circle" menu:more];
     moreButton.menu=more;
 
-    NSView *pen=[self card:NSMakeRect(18,420,524,212) title:@"Перо и письмо" symbol:@"pencil.tip" parent:v];
-    [self label:@"Сглаживание" frame:NSMakeRect(18,141,148,20) parent:pen];
-    smoothSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,137,284,27)];
+    NSView *pen=[self card:NSMakeRect(18,420,524,278) title:@"Перо и письмо" symbol:@"pencil.tip" parent:v];
+    [self label:@"Сглаживание" frame:NSMakeRect(18,207,148,20) parent:pen];
+    smoothSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,203,284,27)];
     smoothSlider.minValue=0; smoothSlider.maxValue=100; smoothSlider.continuous=YES; smoothSlider.toolTip=@"0% — исходные координаты. 100% — усиленная стабилизация и более точное построение кривых. На максимуме возможны задержка и округление мелких деталей."; smoothSlider.target=self; smoothSlider.action=@selector(changeSmoothing:); [pen addSubview:smoothSlider];
-    smoothValue=[self label:@"55%" frame:NSMakeRect(465,141,42,20) parent:pen]; smoothValue.alignment=NSTextAlignmentRight;
+    smoothValue=[self label:@"55%" frame:NSMakeRect(465,207,42,20) parent:pen]; smoothValue.alignment=NSTextAlignmentRight;
     profileControl=[NSSegmentedControl segmentedControlWithLabels:@[@"Точно · 0%",@"Письмо · 55%",@"Плавно · 100%"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(preset:)];
-    profileControl.frame=NSMakeRect(174,104,333,28); [pen addSubview:profileControl];
-    [self label:@"Профиль" frame:NSMakeRect(18,108,148,20) parent:pen];
-    nativeBox=[self toggle:@"Сила нажатия" frame:NSMakeRect(18,72,210,24) action:@selector(changePressure:) parent:pen];
-    curveMenu=[self popup:NSMakeRect(246,68,263,30) items:@[@"Линейная",@"Мягкая",@"Жёсткая"] action:@selector(changePressure:) parent:pen];
+    profileControl.frame=NSMakeRect(174,170,333,28); [pen addSubview:profileControl];
+    [self label:@"Профиль" frame:NSMakeRect(18,174,148,20) parent:pen];
+    nativeBox=[self toggle:@"Сила нажатия" frame:NSMakeRect(18,138,210,24) action:@selector(changePressure:) parent:pen];
+    curveMenu=[self popup:NSMakeRect(246,134,263,30) items:@[@"Линейная",@"Мягкая",@"Жёсткая"] action:@selector(changePressure:) parent:pen];
     [curveMenu setAccessibilityLabel:@"Кривая давления"];
-    [self label:@"Порог касания" frame:NSMakeRect(18,39,148,20) parent:pen];
-    tipSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,35,284,27)];
-    tipSlider.minValue=1; tipSlider.maxValue=1024; tipSlider.continuous=YES; tipSlider.target=self; tipSlider.action=@selector(changeTip:); [pen addSubview:tipSlider];
-    tipValue=[self label:@"1" frame:NSMakeRect(465,39,42,20) parent:pen]; tipValue.alignment=NSTextAlignmentRight;
-    NSTextField *hint=[self label:@"0% — исходные точки · 100% — плавные кривые. Со следующего штриха." frame:NSMakeRect(18,13,488,17) parent:pen];
-    hint.font=[NSFont systemFontOfSize:11]; hint.textColor=NSColor.secondaryLabelColor;
+    [self label:@"Порог касания" frame:NSMakeRect(18,105,148,20) parent:pen];
+    tipSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,101,250,27)];
+    tipSlider.minValue=0; tipSlider.maxValue=1; tipSlider.continuous=YES; tipSlider.target=self; tipSlider.action=@selector(changeTip:);
+    tipSlider.toolTip=@"Нелинейная шкала 1–1024: больше места для лёгкого касания."; [tipSlider setAccessibilityLabel:@"Порог касания"]; [pen addSubview:tipSlider];
+    tipValue=[self label:@"1" frame:NSMakeRect(430,105,49,20) parent:pen]; tipValue.alignment=NSTextAlignmentRight;
+    tipStepper=[[NSStepper alloc] initWithFrame:NSMakeRect(486,100,21,28)];
+    tipStepper.minValue=1; tipStepper.maxValue=PEN_TIP_MAX; tipStepper.increment=1;
+    tipStepper.valueWraps=NO; tipStepper.target=self; tipStepper.action=@selector(changeTip:);
+    tipStepper.toolTip=@"Изменить порог на один уровень"; [tipStepper setAccessibilityLabel:@"Точная настройка порога"]; [pen addSubview:tipStepper];
+    tipHint=[self label:@"" frame:NSMakeRect(18,80,488,17) parent:pen];
+    tipHint.font=[NSFont systemFontOfSize:11]; tipHint.textColor=NSColor.secondaryLabelColor;
+
+    [self label:@"Сила касания" frame:NSMakeRect(18,49,160,20) parent:pen];
+    livePressureLabel=[self label:@"Нет касания · 0 / 4095" frame:NSMakeRect(180,49,327,20) parent:pen];
+    livePressureLabel.alignment=NSTextAlignmentRight;
+    livePressureLabel.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    livePressureLabel.textColor=NSColor.secondaryLabelColor;
+    livePressureBar=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(18,28,489,12)];
+    livePressureBar.style=NSProgressIndicatorStyleBar; livePressureBar.indeterminate=NO;
+    livePressureBar.minValue=0; livePressureBar.maxValue=PEN_PRESSURE_MAX;
+    [livePressureBar setAccessibilityLabel:@"Фактическая сила касания"]; [pen addSubview:livePressureBar];
 
     NSView *canvas=[self card:NSMakeRect(18,250,524,158) title:@"Проверка письма" symbol:@"scribble" parent:v];
     [self button:@"Очистить" frame:NSMakeRect(414,119,95,30) action:@selector(clearTest:) parent:canvas];
