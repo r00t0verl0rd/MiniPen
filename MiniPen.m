@@ -746,7 +746,7 @@ static const int64_t PenDeviceID=0x377056a;
     [screens setAccessibilityLabel:@"Монитор"];
     aspectBox=[self toggle:@"Сохранять пропорции" frame:NSMakeRect(18,15,250,24) action:@selector(changeMapping:) parent:display];
     rotateBox=[self toggle:@"Поворот на 180°" frame:NSMakeRect(270,15,239,24) action:@selector(changeMapping:) parent:display];
-    NSTextField *foot=[self label:@"MiniPen 0.10 · Работает после закрытия окна" frame:NSMakeRect(22,4,515,16) parent:v];
+    NSTextField *foot=[self label:@"MiniPen 0.11 · Работает после закрытия окна" frame:NSMakeRect(22,4,515,16) parent:v];
     foot.font=[NSFont systemFontOfSize:10]; foot.textColor=NSColor.secondaryLabelColor;
 
     diagnosticPopover=[[NSPopover alloc] init]; diagnosticPopover.behavior=NSPopoverBehaviorTransient; diagnosticPopover.animates=NO; diagnosticPopover.delegate=self;

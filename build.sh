@@ -3,9 +3,32 @@ set -euo pipefail
 cd "$(dirname "$0")"
 if [[ "$(uname -s)" != Darwin ]]; then echo 'Сборка приложения требует macOS.' >&2; exit 1; fi
 if ! xcode-select -p >/dev/null 2>&1; then echo 'Установите инструменты: xcode-select --install' >&2; exit 1; fi
-if [[ -e MiniPen.app ]]; then echo 'MiniPen.app уже есть. Переместите старую сборку в другое место перед повторной сборкой.' >&2; exit 1; fi
-stage=$(mktemp -d "${TMPDIR:-/tmp}/minipen.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
+# Rebuild in place, but never overwrite an unrelated file or application.
+if [[ -e MiniPen.app || -L MiniPen.app ]]; then
+  if [[ -L MiniPen.app || ! -d MiniPen.app ]] || [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' MiniPen.app/Contents/Info.plist 2>/dev/null || true)" != local.minipen.wacom ]]; then
+    echo 'MiniPen.app не является ожидаемой сборкой MiniPen. Переместите его вручную.' >&2; exit 1
+  fi
+fi
+# Stage on the same filesystem for a safe replacement after signing.
+stage=$(mktemp -d "$PWD/.minipen-build.XXXXXXXX")
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  if [[ -d "$stage/previous.app" && ! -e MiniPen.app && ! -L MiniPen.app ]]; then
+    if ! mv "$stage/previous.app" ./MiniPen.app; then
+      echo "Не удалось восстановить старую сборку. Она сохранена в $stage/previous.app" >&2
+      exit 1
+    fi
+  elif [[ -d "$stage/previous.app" && "$rc" != 0 ]]; then
+    echo "Предыдущая сборка сохранена в $stage/previous.app" >&2
+    exit "$rc"
+  fi
+  rm -rf "$stage"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 app="$stage/MiniPen.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # Build the native macOS icon before signing, with no runtime dependencies.
@@ -27,6 +50,10 @@ xcrun clang -arch "$(uname -m)" -fobjc-arc -mmacosx-version-min=12.0 -O2 -Wall -
   -o "$app/Contents/MacOS/MiniPen"
 /usr/bin/codesign --force --sign - "$app"
 /usr/bin/codesign --verify --strict "$app"
+if [[ -e MiniPen.app ]]; then
+  mv ./MiniPen.app "$stage/previous.app"
+fi
 mv "$app" ./MiniPen.app
+touch ./MiniPen.app
 printf '\nГотово: %s/MiniPen.app\n' "$PWD"
 printf 'Переместите MiniPen.app в Applications или ~/Applications перед первым запуском.\n'
