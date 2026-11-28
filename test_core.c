@@ -91,5 +91,17 @@ int main(void) {
     for (unsigned i=1;i<=PEN_QUEUE_CAPACITY;i++)
         assert(pen_queue_pop(&fifo,&popped) && popped.x==i);
     assert(!pen_queue_pop(&fifo,&popped));
+    uint8_t frame[8]={0xe0,10,0,20,0,0,0,0};
+    assert(decode_pen_frame(frame,&p) && p.buttons==0 && !p.down);
+    frame[0]=0xe2; assert(decode_pen_frame(frame,&p) && p.buttons==1 && !p.down);
+    frame[0]=0xe4; assert(decode_pen_frame(frame,&p) && p.buttons==2);
+    frame[0]=0xe7; frame[5]=20; assert(decode_pen_frame(frame,&p) && p.buttons==3 && p.down);
+    frame[0]=0x86; assert(decode_pen_frame(frame,&p) && p.buttons==0 && !p.near);
+    assert(pen_button_rising(0,3)==3 && pen_button_rising(3,3)==0);
+    assert(pen_button_rising(3,1)==0 && pen_button_rising(1,3)==2);
+    assert(pen_mouse_action(1,PenActionRight,PenActionUndo,PenActionNone)==PenActionRight);
+    assert(pen_mouse_action(2,PenActionRight,PenActionUndo,PenActionNone)==PenActionNone);
+    assert(pen_mouse_action(3,PenActionRight,PenActionMiddle,PenActionMiddle)==PenActionMiddle);
+    assert(pen_mouse_action(0,PenActionRight,PenActionMiddle,PenActionRight)==PenActionNone);
     puts("Core tests passed"); return 0;
 }

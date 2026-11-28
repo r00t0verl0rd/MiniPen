@@ -5,7 +5,19 @@
 #include <stdint.h>
 #include <math.h>
 
-typedef struct { unsigned x,y,pressure; bool near, down; } Pen;
+typedef struct { unsigned x,y,pressure; bool near, down; unsigned buttons; } Pen;
+typedef enum { PenActionNone, PenActionRight, PenActionMiddle, PenActionUndo,
+               PenActionRedo, PenActionE, PenActionB, PenActionCount } PenAction;
+static inline unsigned pen_button_rising(unsigned previous,unsigned current) {
+    return current & ~previous & 3u;
+}
+/* One mouse drag at a time; keep an existing held action if both are pressed. */
+static inline PenAction pen_mouse_action(unsigned bits,PenAction a,PenAction b,PenAction held) {
+    bool first=(bits&1u) && (a==PenActionRight || a==PenActionMiddle);
+    bool second=(bits&2u) && (b==PenActionRight || b==PenActionMiddle);
+    if ((first && a==held) || (second && b==held)) return held;
+    return first?a:second?b:PenActionNone;
+}
 /* Intuos BT (056a:0377): four 8-byte pen records, then metadata.
  * macOS may supply the report ID separately and pad the report buffer.
  * Layout reference: Linux drivers/hid/wacom_wac.c, Intuos gen3 BT.
@@ -18,6 +30,7 @@ static inline bool decode_pen_frame(const uint8_t *b, Pen *p) {
     p->y=b[3]|((unsigned)b[4]<<8);
     p->pressure=b[5]|((unsigned)b[6]<<8);
     if (p->near && (p->x>15200 || p->y>9500 || p->pressure>4095)) return false;
+    p->buttons=p->near?((b[0]>>1)&3u):0;
     if (!p->near) p->pressure=0;
     p->down=p->near && p->pressure>0;
     return true;

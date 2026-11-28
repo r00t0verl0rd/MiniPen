@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import <IOKit/hid/IOHIDManager.h>
 #import "PenCore.h"
 
@@ -65,7 +66,13 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     IOHIDManagerRef manager;
     CGEventSourceRef eventSource;
     BOOL attached, enabled, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure, inProximity;
-    unsigned threshold, pressure, curve;
+    unsigned threshold, pressure, curve, sideBits;
+    PenAction buttonOne, buttonTwo, heldMouse;
+    BOOL suppressTip, sideArmed;
+    int64_t sideEventNumber;
+    CGPoint sidePoint;
+    NSPopUpButton *buttonOneMenu, *buttonTwoMenu;
+    NSTextField *buttonStatus;
     unsigned long packetCount, sampleCount, sentCount, overflowCount;
     PenQueue motionQueue;
     NSTimer *motionTimer;
@@ -241,9 +248,7 @@ static const int64_t PenDeviceID=0x377056a;
         [self send:kCGEventLeftMouseDragged point:lastPoint sample:sample];
     }
 }
-- (void)releasePen {
-    [watchdogTimer invalidate]; watchdogTimer=nil;
-    hoverValid=NO; lastPacket=0;
+- (void)finishTip {
     if (pressed) {
         if (smoother.strength>0) {
             PenSegment tail=pen_smooth_finish(&smoother);
@@ -254,6 +259,53 @@ static const int64_t PenDeviceID=0x377056a;
         pressed=NO;
     }
     [self flushMotion];
+}
+- (void)postSide:(PenAction)action phase:(unsigned)phase point:(CGPoint)point {
+    BOOL right=action==PenActionRight;
+    CGMouseButton button=right?kCGMouseButtonRight:kCGMouseButtonCenter;
+    CGEventType type=right?(phase==0?kCGEventRightMouseDown:phase==1?kCGEventRightMouseDragged:kCGEventRightMouseUp):
+        (phase==0?kCGEventOtherMouseDown:phase==1?kCGEventOtherMouseDragged:kCGEventOtherMouseUp);
+    CGEventRef e=CGEventCreateMouseEvent(eventSource,type,point,button);
+    if (!e) return;
+    if (phase==0) { strokeNumber=strokeNumber>=INT32_MAX?1:strokeNumber+1; sideEventNumber=strokeNumber; }
+    CGEventSetIntegerValueField(e,kCGMouseEventNumber,sideEventNumber);
+    CGEventSetIntegerValueField(e,kCGMouseEventButtonNumber,button);
+    CGEventSetIntegerValueField(e,kCGMouseEventClickState,1);
+    CGEventSetFlags(e,CGEventGetFlags(e)|kCGEventFlagMaskNonCoalesced);
+    if (phase==1) {
+        CGEventSetIntegerValueField(e,kCGMouseEventDeltaX,llround(point.x-sidePoint.x));
+        CGEventSetIntegerValueField(e,kCGMouseEventDeltaY,llround(point.y-sidePoint.y));
+    }
+    CGEventPost(sessionDelivery?kCGSessionEventTap:kCGHIDEventTap,e); CFRelease(e);
+    sidePoint=point; postedPoint=point; postedPointValid=YES;
+}
+- (void)shortcut:(PenAction)action {
+    CGKeyCode key; CGEventFlags flags=0;
+    switch (action) {
+        case PenActionUndo: key=kVK_ANSI_Z; flags=kCGEventFlagMaskCommand; break;
+        case PenActionRedo: key=kVK_ANSI_Z; flags=kCGEventFlagMaskCommand|kCGEventFlagMaskShift; break;
+        case PenActionE: key=kVK_ANSI_E; break;
+        case PenActionB: key=kVK_ANSI_B; break;
+        default: return;
+    }
+    [self flushMotion];
+    CGEventRef down=CGEventCreateKeyboardEvent(eventSource,key,true);
+    CGEventRef up=CGEventCreateKeyboardEvent(eventSource,key,false);
+    if (down && up) {
+        CGEventSetFlags(down,flags); CGEventSetFlags(up,flags);
+        CGEventTapLocation tap=sessionDelivery?kCGSessionEventTap:kCGHIDEventTap;
+        CGEventPost(tap,down); CGEventPost(tap,up);
+    }
+    if (down) CFRelease(down); if (up) CFRelease(up);
+}
+- (void)releasePen {
+    [watchdogTimer invalidate]; watchdogTimer=nil;
+    hoverValid=NO; lastPacket=0;
+    [self finishTip];
+    if (heldMouse!=PenActionNone) [self postSide:heldMouse phase:2 point:sidePoint];
+    heldMouse=PenActionNone; sideBits=0; suppressTip=NO;
+    // Do not retrigger a held physical switch after a reset/reconfiguration.
+    sideArmed=NO;
     [self proximity:NO point:lastPoint];
     postedPointValid=NO;
 }
@@ -281,8 +333,33 @@ static const int64_t PenDeviceID=0x377056a;
     }
     PenSample sample={p.x,p.y,p.pressure};
     BOOL down=tip_down(p,threshold,pressed);
-    if (!down && !pressed && hoverValid && pen_same(sample,hoverSample)) return;
     CGPoint pt=[self pointForSample:sample];
+    unsigned bits=p.buttons;
+    if (!bits) sideArmed=YES;
+    unsigned active=sideArmed?bits:0;
+    unsigned rising=pen_button_rising(sideBits,active);
+    BOOL sideChanged=active!=sideBits;
+    sideBits=active;
+    PenAction wanted=pen_mouse_action(active,buttonOne,buttonTwo,heldMouse);
+    if (wanted!=heldMouse) {
+        [self finishTip];
+        if (heldMouse!=PenActionNone) [self postSide:heldMouse phase:2 point:pt];
+        heldMouse=wanted;
+        if (heldMouse!=PenActionNone) {
+            [self postSide:heldMouse phase:0 point:pt];
+            suppressTip=YES;
+        }
+    } else if (heldMouse!=PenActionNone && !CGPointEqualToPoint(pt,sidePoint)) {
+        [self postSide:heldMouse phase:1 point:pt];
+    }
+    if (rising&1u) [self shortcut:buttonOne];
+    if ((rising&2u) && (!(rising&1u) || buttonTwo!=buttonOne)) [self shortcut:buttonTwo];
+    if (heldMouse!=PenActionNone) { lastPoint=pt; hoverValid=NO; return; }
+    if (suppressTip) {
+        if (p.pressure==0) suppressTip=NO;
+        down=NO;
+    }
+    if (!sideChanged && !down && !pressed && hoverValid && pen_same(sample,hoverSample)) return;
     [self proximity:YES point:pt];
     if (down && !pressed) {
         // Snapshot the setting for this stroke so slider changes never jump mid-line.
@@ -353,6 +430,8 @@ static const int64_t PenDeviceID=0x377056a;
     NSString *pause=enabled?@"Приостановить перо":@"Включить перо";
     if (![pauseItem.title isEqualToString:pause]) pauseItem.title=pause;
     if (!window.isVisible) return;
+    NSString *buttons=[NSString stringWithFormat:@"Кнопки: 1 %@    2 %@",(sideBits&1u)?@"●":@"○",(sideBits&2u)?@"●":@"○"];
+    if (![buttonStatus.stringValue isEqualToString:buttons]) buttonStatus.stringValue=buttons;
     if (![statusLabel.stringValue isEqualToString:state]) {
         statusLabel.stringValue=state; statusLabel.textColor=color;
     }
@@ -431,7 +510,7 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)screensChanged:(NSNotification *)n { (void)n; [self refreshScreens]; }
 - (void)loadPrefs {
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
-    [d registerDefaults:@{@"Screen":MainScreenKey,@"Enabled":@YES,@"Aspect":@NO,@"Rotate":@NO,@"Threshold":@1,@"NativePressure":@YES,@"Curve":@0,@"Smoothing":@0.55,@"DirectDelivery":@NO,@"SessionDelivery":@YES}];
+    [d registerDefaults:@{@"Screen":MainScreenKey,@"Enabled":@YES,@"Aspect":@NO,@"Rotate":@NO,@"Threshold":@1,@"NativePressure":@YES,@"Curve":@0,@"Smoothing":@0.55,@"DirectDelivery":@NO,@"SessionDelivery":@YES,@"PenButton1":@1,@"PenButton2":@3}];
     selected=[d stringForKey:@"Screen"] ?: MainScreenKey;
     enabled=[d boolForKey:@"Enabled"]; aspect=[d boolForKey:@"Aspect"]; rotate=[d boolForKey:@"Rotate"];
     nativePressure=[d boolForKey:@"NativePressure"]; curve=(unsigned)MAX(0,MIN(2,[d integerForKey:@"Curve"]));
@@ -439,17 +518,21 @@ static const int64_t PenDeviceID=0x377056a;
     smoothing=clamp01([d doubleForKey:@"Smoothing"]);
     directDelivery=[d boolForKey:@"DirectDelivery"];
     sessionDelivery=[d boolForKey:@"SessionDelivery"];
+    buttonOne=(PenAction)MAX(0,MIN(PenActionCount-1,[d integerForKey:@"PenButton1"]));
+    buttonTwo=(PenAction)MAX(0,MIN(PenActionCount-1,[d integerForKey:@"PenButton2"]));
 }
 - (void)savePrefs {
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     [d setObject:selected forKey:@"Screen"]; [d setBool:enabled forKey:@"Enabled"];
     [d setBool:aspect forKey:@"Aspect"]; [d setBool:rotate forKey:@"Rotate"]; [d setInteger:threshold forKey:@"Threshold"];
     [d setBool:nativePressure forKey:@"NativePressure"]; [d setInteger:curve forKey:@"Curve"]; [d setDouble:smoothing forKey:@"Smoothing"]; [d setBool:directDelivery forKey:@"DirectDelivery"]; [d setBool:sessionDelivery forKey:@"SessionDelivery"];
+    [d setInteger:buttonOne forKey:@"PenButton1"]; [d setInteger:buttonTwo forKey:@"PenButton2"];
 }
 - (void)syncControls {
     enableBox.state=enabled?NSControlStateValueOn:NSControlStateValueOff;
     directBox.state=directDelivery?NSControlStateValueOn:NSControlStateValueOff;
     sessionBox.state=sessionDelivery?NSControlStateValueOn:NSControlStateValueOff;
+    [buttonOneMenu selectItemAtIndex:buttonOne]; [buttonTwoMenu selectItemAtIndex:buttonTwo];
     aspectBox.state=aspect?NSControlStateValueOn:NSControlStateValueOff;
     rotateBox.state=rotate?NSControlStateValueOn:NSControlStateValueOff;
     nativeBox.state=nativePressure?NSControlStateValueOn:NSControlStateValueOff;
@@ -463,11 +546,17 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)toggleEnabled:(id)sender { (void)sender; enabled=!enabled; [self releasePen]; [self savePrefs]; [self syncControls]; }
 - (void)changeMapping:(id)sender { (void)sender; [self releasePen]; aspect=aspectBox.state==NSControlStateValueOn; rotate=rotateBox.state==NSControlStateValueOn; mapping=pen_mapping(targetBounds.size.width,targetBounds.size.height,aspect,rotate); [self savePrefs]; }
 - (void)changeTip:(id)sender { (void)sender; threshold=(unsigned)tipSlider.integerValue; tipValue.stringValue=[NSString stringWithFormat:@"%u",threshold]; [self savePrefs]; }
+- (void)changeButtons:(id)sender {
+    (void)sender; [self releasePen];
+    buttonOne=(PenAction)buttonOneMenu.indexOfSelectedItem;
+    buttonTwo=(PenAction)buttonTwoMenu.indexOfSelectedItem;
+    [self savePrefs]; [self refreshStatus];
+}
 - (void)changeSession:(id)sender { (void)sender; [self releasePen]; sessionDelivery=sessionBox.state==NSControlStateValueOn; [self savePrefs]; }
 - (void)changeDelivery:(id)sender { (void)sender; [self flushMotion]; directDelivery=directBox.state==NSControlStateValueOn; [self savePrefs]; }
 - (void)changeSmoothing:(id)sender { (void)sender; smoothing=clamp01(smoothSlider.doubleValue/100); smoothValue.stringValue=[NSString stringWithFormat:@"%.0f%%",smoothing*100]; [self savePrefs]; }
 - (void)changePressure:(id)sender { (void)sender; [self releasePen]; nativePressure=nativeBox.state==NSControlStateValueOn; curve=(unsigned)MAX(0,curveMenu.indexOfSelectedItem); [self savePrefs]; [self syncControls]; }
-- (void)reset:(id)sender { (void)sender; [self releasePen]; selected=MainScreenKey; enabled=YES; aspect=NO; rotate=NO; threshold=1; nativePressure=YES; curve=0; smoothing=.55; directDelivery=NO; sessionDelivery=YES; [self savePrefs]; [self syncControls]; [self refreshScreens]; }
+- (void)reset:(id)sender { (void)sender; [self releasePen]; selected=MainScreenKey; enabled=YES; aspect=NO; rotate=NO; threshold=1; nativePressure=YES; curve=0; smoothing=.55; directDelivery=NO; sessionDelivery=YES; buttonOne=PenActionRight; buttonTwo=PenActionUndo; [self savePrefs]; [self syncControls]; [self refreshScreens]; }
 - (void)requestPermissions:(id)sender {
     (void)sender;
     if (!CGPreflightPostEventAccess()) CGRequestPostEventAccess();
@@ -500,41 +589,51 @@ static const int64_t PenDeviceID=0x377056a;
     label.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
 }
 - (void)makeWindow {
-    CGFloat height=MIN(730.0,MAX(320.0,NSScreen.mainScreen.visibleFrame.size.height-40.0));
+    CGFloat height=MIN(836.0,MAX(320.0,NSScreen.mainScreen.visibleFrame.size.height-40.0));
     window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,520,height) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
     window.title=@"MiniPen — настройки"; window.releasedWhenClosed=NO; window.delegate=self;
     NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:window.contentView.bounds];
     scroll.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable;
     scroll.hasVerticalScroller=YES; scroll.autohidesScrollers=YES;
-    NSView *v=[[NSView alloc] initWithFrame:NSMakeRect(0,0,520,730)];
+    NSView *v=[[NSView alloc] initWithFrame:NSMakeRect(0,0,520,836)];
     scroll.documentView=v; window.contentView=scroll;
-    NSTextField *heading=[self label:@"MiniPen" frame:NSMakeRect(24,686,250,30) parent:v]; heading.font=[NSFont systemFontOfSize:24 weight:NSFontWeightSemibold];
-    directBox=[self check:@"Минимум задержки" frame:NSMakeRect(312,688,184,24) action:@selector(changeDelivery:) parent:v];
+    NSTextField *heading=[self label:@"MiniPen" frame:NSMakeRect(24,792,250,30) parent:v]; heading.font=[NSFont systemFontOfSize:24 weight:NSFontWeightSemibold];
+    directBox=[self check:@"Минимум задержки" frame:NSMakeRect(312,794,184,24) action:@selector(changeDelivery:) parent:v];
     directBox.toolTip=@"Отправлять точки сразу, без очереди. Если линии угловатые, выключите этот режим.";
-    statusLabel=[self label:@"Ожидание планшета" frame:NSMakeRect(25,659,470,20) parent:v];
-    enableBox=[self check:@"Включить перо Wacom" frame:NSMakeRect(22,631,235,24) action:@selector(changeEnabled:) parent:v];
-    sessionBox=[self check:@"Совместимость с ПО" frame:NSMakeRect(270,631,226,24) action:@selector(changeSession:) parent:v];
+    statusLabel=[self label:@"Ожидание планшета" frame:NSMakeRect(25,765,470,20) parent:v];
+    enableBox=[self check:@"Включить перо Wacom" frame:NSMakeRect(22,737,235,24) action:@selector(changeEnabled:) parent:v];
+    sessionBox=[self check:@"Совместимость с ПО" frame:NSMakeRect(270,737,226,24) action:@selector(changeSession:) parent:v];
     sessionBox.toolTip=@"Отправлять события через системную сессию macOS. Если курсор или давление работают хуже, выключите этот режим.";
 
-    [self section:@"Перо и письмо" y:601 parent:v];
-    [self label:@"Сглаживание" frame:NSMakeRect(25,572,148,20) parent:v];
-    smoothSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,568,260,27)]; smoothSlider.minValue=0; smoothSlider.maxValue=100; smoothSlider.continuous=YES; smoothSlider.target=self; smoothSlider.action=@selector(changeSmoothing:); [v addSubview:smoothSlider];
-    smoothValue=[self label:@"55%" frame:NSMakeRect(444,572,50,20) parent:v]; smoothValue.alignment=NSTextAlignmentRight;
-    NSTextField *smoothHint=[self label:@"0% — точно, 55% — письмо, 100% — плавнее. Со следующего штриха." frame:NSMakeRect(25,550,470,17) parent:v]; smoothHint.font=[NSFont systemFontOfSize:11]; smoothHint.textColor=NSColor.secondaryLabelColor;
-    NSPopUpButton *presets=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(171,515,326,30) pullsDown:NO];
+    [self section:@"Перо и письмо" y:707 parent:v];
+    [self label:@"Сглаживание" frame:NSMakeRect(25,678,148,20) parent:v];
+    smoothSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,674,260,27)]; smoothSlider.minValue=0; smoothSlider.maxValue=100; smoothSlider.continuous=YES; smoothSlider.target=self; smoothSlider.action=@selector(changeSmoothing:); [v addSubview:smoothSlider];
+    smoothValue=[self label:@"55%" frame:NSMakeRect(444,678,50,20) parent:v]; smoothValue.alignment=NSTextAlignmentRight;
+    NSTextField *smoothHint=[self label:@"0% — точно, 55% — письмо, 100% — плавнее. Со следующего штриха." frame:NSMakeRect(25,656,470,17) parent:v]; smoothHint.font=[NSFont systemFontOfSize:11]; smoothHint.textColor=NSColor.secondaryLabelColor;
+    NSPopUpButton *presets=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(171,621,326,30) pullsDown:NO];
     [presets addItemsWithTitles:@[@"Быстрые настройки…",@"Без сглаживания · 0%",@"Рукописный текст · 55%",@"Максимум · 100%"]]; presets.target=self; presets.action=@selector(preset:); [v addSubview:presets];
-    [self label:@"Профиль" frame:NSMakeRect(25,522,148,20) parent:v];
-    [self label:@"Порог касания" frame:NSMakeRect(25,490,148,20) parent:v];
-    tipSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,486,260,27)]; tipSlider.minValue=1; tipSlider.maxValue=1024; tipSlider.continuous=YES; tipSlider.target=self; tipSlider.action=@selector(changeTip:); [v addSubview:tipSlider];
-    tipValue=[self label:@"1" frame:NSMakeRect(444,490,50,20) parent:v]; tipValue.alignment=NSTextAlignmentRight;
+    [self label:@"Профиль" frame:NSMakeRect(25,628,148,20) parent:v];
+    [self label:@"Порог касания" frame:NSMakeRect(25,596,148,20) parent:v];
+    tipSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,592,260,27)]; tipSlider.minValue=1; tipSlider.maxValue=1024; tipSlider.continuous=YES; tipSlider.target=self; tipSlider.action=@selector(changeTip:); [v addSubview:tipSlider];
+    tipValue=[self label:@"1" frame:NSMakeRect(444,596,50,20) parent:v]; tipValue.alignment=NSTextAlignmentRight;
     tipSlider.toolTip=@"Меньше — легче начать писать, больше — требуется сильнее нажать.";
-    nativeBox=[self check:@"Передавать силу нажатия" frame:NSMakeRect(22,459,474,24) action:@selector(changePressure:) parent:v];
-    [self label:@"Кривая давления" frame:NSMakeRect(25,430,148,20) parent:v];
-    curveMenu=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(171,422,326,32) pullsDown:NO];
+    nativeBox=[self check:@"Передавать силу нажатия" frame:NSMakeRect(22,565,474,24) action:@selector(changePressure:) parent:v];
+    [self label:@"Кривая давления" frame:NSMakeRect(25,536,148,20) parent:v];
+    curveMenu=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(171,528,326,32) pullsDown:NO];
     [curveMenu addItemsWithTitles:@[@"Линейная",@"Мягкая",@"Жёсткая"]]; curveMenu.target=self; curveMenu.action=@selector(changePressure:); [v addSubview:curveMenu];
-    pressureBar=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(25,402,370,12)]; pressureBar.style=NSProgressIndicatorStyleBar; pressureBar.indeterminate=NO; pressureBar.minValue=0; pressureBar.maxValue=4095; [v addSubview:pressureBar];
-    pressureLabel=[self label:@"0 / 4095" frame:NSMakeRect(400,399,94,18) parent:v]; pressureLabel.alignment=NSTextAlignmentRight; pressureLabel.font=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+    pressureBar=[[NSProgressIndicator alloc] initWithFrame:NSMakeRect(25,508,370,12)]; pressureBar.style=NSProgressIndicatorStyleBar; pressureBar.indeterminate=NO; pressureBar.minValue=0; pressureBar.maxValue=4095; [v addSubview:pressureBar];
+    pressureLabel=[self label:@"0 / 4095" frame:NSMakeRect(400,505,94,18) parent:v]; pressureLabel.alignment=NSTextAlignmentRight; pressureLabel.font=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
 
+    [self section:@"Кнопки пера" y:482 parent:v];
+    NSArray<NSString *> *actions=@[@"Нет действия",@"Правый клик",@"Средняя кнопка / панорамирование",@"Отменить (⌘Z)",@"Повторить (⇧⌘Z)",@"Ластик (E)",@"Кисть (B)"];
+    [self label:@"Кнопка 1" frame:NSMakeRect(25,453,145,20) parent:v];
+    buttonOneMenu=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(171,445,326,32) pullsDown:NO];
+    [buttonOneMenu addItemsWithTitles:actions]; buttonOneMenu.target=self; buttonOneMenu.action=@selector(changeButtons:); [v addSubview:buttonOneMenu];
+    [self label:@"Кнопка 2" frame:NSMakeRect(25,422,145,20) parent:v];
+    buttonTwoMenu=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(171,414,326,32) pullsDown:NO];
+    [buttonTwoMenu addItemsWithTitles:actions]; buttonTwoMenu.target=self; buttonTwoMenu.action=@selector(changeButtons:); [v addSubview:buttonTwoMenu];
+    buttonStatus=[self label:@"Кнопки: 1 ○    2 ○" frame:NSMakeRect(25,394,470,18) parent:v];
+    buttonStatus.font=[NSFont systemFontOfSize:11]; buttonStatus.textColor=NSColor.secondaryLabelColor;
     [self section:@"Проверка письма" y:371 parent:v];
     [self button:@"Очистить" frame:NSMakeRect(400,362,97,30) action:@selector(clearTest:) parent:v];
     testView=[[PenTestView alloc] initWithFrame:NSMakeRect(25,239,470,120)]; [v addSubview:testView];
@@ -551,8 +650,8 @@ static const int64_t PenDeviceID=0x377056a;
     [self button:@"Разрешения…" frame:NSMakeRect(20,46,150,32) action:@selector(requestPermissions:) parent:v];
     [self button:@"Переподключить" frame:NSMakeRect(182,46,150,32) action:@selector(reconnect:) parent:v];
     [self button:@"Сбросить" frame:NSMakeRect(344,46,150,32) action:@selector(reset:) parent:v];
-    NSTextField *foot=[self label:@"MiniPen 0.6 · Закрытие окна не останавливает перо." frame:NSMakeRect(25,15,470,18) parent:v]; foot.font=[NSFont systemFontOfSize:11]; foot.textColor=NSColor.secondaryLabelColor;
-    [scroll.contentView scrollToPoint:NSMakePoint(0,MAX(0.0,730-scroll.contentView.bounds.size.height))];
+    NSTextField *foot=[self label:@"MiniPen 0.7 · Закрытие окна не останавливает перо." frame:NSMakeRect(25,15,470,18) parent:v]; foot.font=[NSFont systemFontOfSize:11]; foot.textColor=NSColor.secondaryLabelColor;
+    [scroll.contentView scrollToPoint:NSMakePoint(0,MAX(0.0,836-scroll.contentView.bounds.size.height))];
     [scroll reflectScrolledClipView:scroll.contentView];
     [window center];
 }
