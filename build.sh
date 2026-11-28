@@ -7,7 +7,16 @@ if [[ -e MiniPen.app ]]; then echo 'MiniPen.app уже есть. Перемес�
 stage=$(mktemp -d "${TMPDIR:-/tmp}/minipen.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 app="$stage/MiniPen.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+# Build the native macOS icon before signing, with no runtime dependencies.
+iconset="$stage/MiniPen.iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+  /usr/bin/sips -z "$size" "$size" Resources/AppIcon.png --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  retina=$((size * 2))
+  /usr/bin/sips -z "$retina" "$retina" Resources/AppIcon.png --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+done
+/usr/bin/iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 cp Info.plist "$app/Contents/Info.plist"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
 xcrun clang -arch "$(uname -m)" -fobjc-arc -mmacosx-version-min=12.0 -O2 -Wall -Wextra MiniPen.m \
