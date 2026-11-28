@@ -6,18 +6,43 @@
 #include <math.h>
 
 typedef struct { unsigned x,y,pressure; bool near, down; } Pen;
-/* Same first-sample Bluetooth decoder as the tested MiniPen 0.1. */
-static inline bool decode_pen(unsigned id, const uint8_t *b, size_t n, Pen *p) {
-    if (id != 0x81 || !b || !p) return false;
-    if (n >= 8 && b[0] == 0x81 && n != 360) { b++; n--; }
-    if (n < 7) return false;
-    p->near = (b[0] & 0x20) != 0;
-    p->x = b[1] | ((unsigned)b[2]<<8);
-    p->y = b[3] | ((unsigned)b[4]<<8);
-    p->pressure = b[5] | ((unsigned)b[6]<<8);
-    if (p->near && (p->x > 15200 || p->y > 9500 || p->pressure > 4095)) return false;
-    p->down = p->near && p->pressure > 0;
+/* Intuos BT (056a:0377): four 8-byte pen records, then metadata.
+ * macOS may supply the report ID separately and pad the report buffer.
+ * Layout reference: Linux drivers/hid/wacom_wac.c, Intuos gen3 BT.
+ * Only valid records are processed; never interpret metadata as pen data. */
+enum { PEN_REPORT_SAMPLES=4, PEN_FRAME_BYTES=8 };
+static inline bool decode_pen_frame(const uint8_t *b, Pen *p) {
+    if (!(b[0]&0x80)) return false;
+    p->near=(b[0]&0x60)==0x60;
+    p->x=b[1]|((unsigned)b[2]<<8);
+    p->y=b[3]|((unsigned)b[4]<<8);
+    p->pressure=b[5]|((unsigned)b[6]<<8);
+    if (p->near && (p->x>15200 || p->y>9500 || p->pressure>4095)) return false;
+    if (!p->near) p->pressure=0;
+    p->down=p->near && p->pressure>0;
     return true;
+}
+static inline size_t decode_pen_report(unsigned id, const uint8_t *b, size_t n,
+                                       Pen out[PEN_REPORT_SAMPLES]) {
+    if (id!=0x81 || !b || !out) return 0;
+    /* 45-byte payload / 46-byte wire report; preserve the observed
+     * 360-byte macOS payload convention. A 361-byte buffer includes ID. */
+    if (n>=8 && b[0]==0x81 && n!=45 && n!=360) { ++b; --n; }
+    size_t frames=n/PEN_FRAME_BYTES;
+    if (frames>PEN_REPORT_SAMPLES) frames=PEN_REPORT_SAMPLES;
+    if (!frames && n>=7) frames=1; // legacy short single-sample report
+    size_t count=0;
+    for (size_t i=0;i<frames;i++) {
+        Pen p;
+        if (decode_pen_frame(b+i*PEN_FRAME_BYTES,&p)) out[count++]=p;
+    }
+    return count;
+}
+/* Retain a single-sample helper for existing unit tests/callers. */
+static inline bool decode_pen(unsigned id,const uint8_t *b,size_t n,Pen *p) {
+    Pen samples[PEN_REPORT_SAMPLES];
+    if (!p || !decode_pen_report(id,b,n,samples)) return false;
+    *p=samples[0]; return true;
 }
 static inline double clamp01(double x) { return fmin(1.0, fmax(0.0, x)); }
 /* 0 = linear, 1 = soft (lighter hand), 2 = firm. */

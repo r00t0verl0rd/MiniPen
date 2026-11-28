@@ -19,6 +19,9 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     CGEventSourceRef eventSource;
     BOOL attached, enabled, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure, inProximity;
     unsigned threshold, pressure, curve;
+    unsigned long packetCount, sampleCount;
+    CFAbsoluteTime diagnosticTime;
+    unsigned long diagnosticPackets, diagnosticSamples;
     CGPoint lastPoint;
     PenSmoother smoother;
     PenMapping mapping;
@@ -34,7 +37,7 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     NSPopUpButton *screens, *curveMenu;
     NSButton *enableBox, *aspectBox, *rotateBox, *nativeBox;
     NSSlider *tipSlider, *smoothSlider;
-    NSTextField *smoothValue;
+    NSTextField *smoothValue, *diagnosticLabel;
     NSTextField *tipValue, *statusLabel, *permissionLabel, *pressureLabel;
     NSProgressIndicator *pressureBar;
     NSStatusItem *statusItem;
@@ -43,6 +46,7 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     NSString *shownState;
 }
 - (void)receive:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len;
+- (void)processPen:(Pen)p;
 - (void)deviceAttached;
 - (void)deviceRemoved;
 @end
@@ -80,7 +84,7 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)send:(CGEventType)type point:(CGPoint)point sample:(PenSample)sample {
     CGEventRef e=CGEventCreateMouseEvent(eventSource,type,point,kCGMouseButtonLeft);
     if (!e) return;
-    if (type==kCGEventLeftMouseDragged && smoother.strength>0)
+    if (type==kCGEventLeftMouseDragged)
         CGEventSetFlags(e,CGEventGetFlags(e)|kCGEventFlagMaskNonCoalesced);
     if (nativePressure) {
         BOOL contact=(type==kCGEventLeftMouseDown || type==kCGEventLeftMouseDragged);
@@ -135,8 +139,14 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)deviceAttached { attached=YES; hidError=nil; [self refreshStatus]; }
 - (void)deviceRemoved { attached=NO; pressure=0; lastPacket=0; [self releasePen]; [self refreshStatus]; }
 - (void)receive:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len {
-    Pen p;
-    if (!decode_pen(rid,bytes,(size_t)len,&p)) return;
+    Pen samples[PEN_REPORT_SAMPLES];
+    size_t count=decode_pen_report(rid,bytes,(size_t)len,samples);
+    if (!count) return;
+    ++packetCount; sampleCount+=count;
+    // Process real hardware samples in order, not just the first frame.
+    for (size_t i=0;i<count;i++) [self processPen:samples[i]];
+}
+- (void)processPen:(Pen)p {
     attached=YES;
     pressure=p.near?p.pressure:0;
     if (!enabled || !permissionPost || !p.near || CGRectIsEmpty(targetBounds)) {
@@ -250,7 +260,16 @@ static const int64_t PenDeviceID=0x377056a;
     if (oldListen!=permissionListen || oldPost!=permissionPost) [self refreshPermissionLabel];
     [self refreshStatus];
 }
-- (void)updateUI:(NSTimer *)sender { (void)sender; [self refreshStatus]; }
+- (void)updateUI:(NSTimer *)sender {
+    (void)sender; [self refreshStatus];
+    CFAbsoluteTime now=CFAbsoluteTimeGetCurrent();
+    double elapsed=now-diagnosticTime;
+    if (elapsed>=1.0) {
+        diagnosticLabel.stringValue=[NSString stringWithFormat:@"HID: %.0f пак./с · %.0f точек/с",
+            (packetCount-diagnosticPackets)/elapsed,(sampleCount-diagnosticSamples)/elapsed];
+        diagnosticTime=now; diagnosticPackets=packetCount; diagnosticSamples=sampleCount;
+    }
+}
 - (void)resolveTarget {
     [self releasePen]; targetDisplay=CGMainDisplayID();
     for (NSScreen *s in NSScreen.screens) {
@@ -364,13 +383,16 @@ static const int64_t PenDeviceID=0x377056a;
     [self button:@"Разрешения…" frame:NSMakeRect(18,43,145,32) action:@selector(requestPermissions:) parent:v];
     [self button:@"Переподключить" frame:NSMakeRect(166,43,153,32) action:@selector(reconnect:) parent:v];
     [self button:@"Сбросить" frame:NSMakeRect(330,43,151,32) action:@selector(reset:) parent:v];
-    NSTextField *foot=[self label:@"MiniPen 0.3 · Bluetooth · Закрытие окна не останавливает перо." frame:NSMakeRect(23,13,456,17) parent:v]; foot.font=[NSFont systemFontOfSize:11]; foot.textColor=NSColor.secondaryLabelColor;
+    NSTextField *foot=[self label:@"MiniPen 0.4 · Bluetooth" frame:NSMakeRect(23,13,185,17) parent:v]; foot.font=[NSFont systemFontOfSize:11]; foot.textColor=NSColor.secondaryLabelColor;
+    diagnosticLabel=[self label:@"HID: —" frame:NSMakeRect(210,13,267,17) parent:v]; diagnosticLabel.font=[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular]; diagnosticLabel.textColor=NSColor.secondaryLabelColor; diagnosticLabel.alignment=NSTextAlignmentRight;
     [window center];
 }
 - (void)showSettings:(id)sender {
     (void)sender; [NSApp activateIgnoringOtherApps:YES]; [window makeKeyAndOrderFront:nil];
     [self poll:nil]; [self refreshPermissionLabel]; [self refreshStatus];
     if (!uiTimer) {
+        diagnosticTime=CFAbsoluteTimeGetCurrent(); diagnosticPackets=packetCount; diagnosticSamples=sampleCount;
+        diagnosticLabel.stringValue=@"HID: —";
         uiTimer=[NSTimer timerWithTimeInterval:.25 target:self selector:@selector(updateUI:) userInfo:nil repeats:YES];
         uiTimer.tolerance=.05;
         [NSRunLoop.mainRunLoop addTimer:uiTimer forMode:NSRunLoopCommonModes];

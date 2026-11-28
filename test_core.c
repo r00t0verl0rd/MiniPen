@@ -10,6 +10,28 @@ int main(void) {
     assert(decode_pen(0x81,sample+1,sizeof sample-1,&p) && p.x==7306);
     assert(!decode_pen(0x80,sample,sizeof sample,&p));
     assert(!decode_pen(0x81,sample,3,&p));
+    // Four chronological samples in a real-layout Bluetooth report.
+    uint8_t report[46]={0x81};
+    for (unsigned i=0;i<4;i++) {
+        uint8_t *f=report+1+i*8;
+        f[0]=0xe1; f[1]=(uint8_t)(10+i); f[3]=(uint8_t)(20+i); f[5]=(uint8_t)(30+i);
+    }
+    Pen batch[4];
+    assert(decode_pen_report(0x81,report,sizeof report,batch)==4);
+    for (unsigned i=0;i<4;i++) assert(batch[i].x==10+i && batch[i].y==20+i && batch[i].pressure==30+i && batch[i].down);
+    assert(decode_pen_report(0x81,report+1,45,batch)==4);
+    uint8_t padded[360]={0};
+    for (unsigned i=0;i<45;i++) padded[i]=report[i+1];
+    assert(decode_pen_report(0x81,padded,sizeof padded,batch)==4);
+    report[9]=0; // invalid middle frame: skip it, not the rest
+    assert(decode_pen_report(0x81,report,46,batch)==3 && batch[1].x==12);
+    report[25]=0x80; // valid proximity-out frame at end
+    assert(decode_pen_report(0x81,report,46,batch)==3 && !batch[2].near && !batch[2].down);
+    report[9]=0xe1; report[10]=0xff; report[11]=0xff; // invalid X
+    assert(decode_pen_report(0x81,report,46,batch)==3);
+    assert(decode_pen_report(0x81,report,9,batch)==1);
+    assert(decode_pen_report(0x81,report,3,batch)==0);
+    assert(decode_pen_report(0x80,report,46,batch)==0);
     assert(tip_down(p,1,false)); assert(tip_down(p,1024,false));
     p.pressure=100; assert(!tip_down(p,120,false)); assert(tip_down(p,120,true));
     p.pressure=0; assert(!tip_down(p,1,true));
