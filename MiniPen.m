@@ -10,7 +10,16 @@ static inline double monotonicSeconds(void) {
     return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
 }
 
+static NSTimer *repeatTimer(id target, SEL action, double interval, double tolerance) {
+    NSTimer *timer=[NSTimer timerWithTimeInterval:interval target:target selector:action userInfo:nil repeats:YES];
+    timer.tolerance=tolerance;
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+    return timer;
+}
 static NSString *const MainScreenKey = @"main";
+static NSDictionary *defaultPrefs(void) {
+    return @{@"Screen":MainScreenKey,@"Enabled":@YES,@"Aspect":@NO,@"Rotate":@NO,@"Threshold":@1,@"NativePressure":@YES,@"Curve":@0,@"Smoothing":@0.55,@"DirectDelivery":@NO,@"SessionDelivery":@YES,@"PenButton1":@1,@"PenButton2":@2};
+}
 static NSString *screenKey(CGDirectDisplayID d) {
     CFUUIDRef uuid=CGDisplayCreateUUIDFromDisplayID(d);
     if (!uuid) return [NSString stringWithFormat:@"id:%u",d];
@@ -88,7 +97,6 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     unsigned threshold, pressure, curve, sideBits;
     PenAction buttonOne, buttonTwo, heldMouse;
     BOOL suppressTip, sideArmed;
-    int64_t sideEventNumber;
     CGPoint sidePoint;
     NSPopUpButton *buttonOneMenu, *buttonTwoMenu;
     NSTextField *buttonStatus;
@@ -116,7 +124,6 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     double smoothing;
     double lastPacket, reportTime;
     NSString *selected;
-    CGDirectDisplayID targetDisplay;
     CGRect targetBounds;
     NSString *hidError;
     NSWindow *window;
@@ -219,19 +226,19 @@ static const int64_t PenDeviceID=0x377056a;
     postedPoint=point; postedPointValid=YES;
     if (type==kCGEventLeftMouseDragged) ++sentCount;
 }
-- (void)drainMotion:(NSTimer *)sender {
-    (void)sender;
+- (void)postNextMotion {
     PenMotion p;
     if (pen_queue_pop(&motionQueue,&p))
         [self postEvent:kCGEventLeftMouseDragged point:CGPointMake(p.point.x,p.point.y) sample:p.sample];
+}
+- (void)drainMotion:(NSTimer *)sender {
+    (void)sender; [self postNextMotion];
     if (!motionQueue.count) { [motionTimer invalidate]; motionTimer=nil; }
 }
 - (void)flushMotion {
     if (!motionTimer && !motionQueue.count) return;
     [motionTimer invalidate]; motionTimer=nil;
-    PenMotion p;
-    while (pen_queue_pop(&motionQueue,&p))
-        [self postEvent:kCGEventLeftMouseDragged point:CGPointMake(p.point.x,p.point.y) sample:p.sample];
+    while (motionQueue.count) [self postNextMotion];
 }
 - (void)send:(CGEventType)type point:(CGPoint)point sample:(PenSample)sample {
     if (type!=kCGEventLeftMouseDragged || smoother.strength==0 || directDelivery) {
@@ -241,17 +248,12 @@ static const int64_t PenDeviceID=0x377056a;
     // run-loop turns, but cap the backlog and never lose/reorder a point.
     if (!motionTimer) {
         [self postEvent:type point:point sample:sample];
-        motionTimer=[NSTimer timerWithTimeInterval:.003 target:self selector:@selector(drainMotion:) userInfo:nil repeats:YES];
-        [NSRunLoop.mainRunLoop addTimer:motionTimer forMode:NSRunLoopCommonModes];
+        motionTimer=repeatTimer(self,@selector(drainMotion:),.003,0);
         return;
     }
     PenMotion motion={sample,{point.x,point.y}};
     if (!pen_queue_push(&motionQueue,motion)) {
-        PenMotion oldest;
-        if (pen_queue_pop(&motionQueue,&oldest)) {
-            ++overflowCount;
-            [self postEvent:type point:CGPointMake(oldest.point.x,oldest.point.y) sample:oldest.sample];
-        }
+        ++overflowCount; [self postNextMotion];
         (void)pen_queue_push(&motionQueue,motion);
     }
 }
@@ -291,13 +293,16 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)postSide:(PenAction)action phase:(unsigned)phase point:(CGPoint)point {
     BOOL left=action==PenActionLeft, right=action==PenActionRight;
     CGMouseButton button=left?kCGMouseButtonLeft:right?kCGMouseButtonRight:kCGMouseButtonCenter;
-    CGEventType type=left?(phase==0?kCGEventLeftMouseDown:phase==1?kCGEventLeftMouseDragged:kCGEventLeftMouseUp):
-        right?(phase==0?kCGEventRightMouseDown:phase==1?kCGEventRightMouseDragged:kCGEventRightMouseUp):
-        (phase==0?kCGEventOtherMouseDown:phase==1?kCGEventOtherMouseDragged:kCGEventOtherMouseUp);
+    static const CGEventType types[][3]={
+        {kCGEventLeftMouseDown,kCGEventLeftMouseDragged,kCGEventLeftMouseUp},
+        {kCGEventRightMouseDown,kCGEventRightMouseDragged,kCGEventRightMouseUp},
+        {kCGEventOtherMouseDown,kCGEventOtherMouseDragged,kCGEventOtherMouseUp}};
+    CGEventType type=types[button][phase];
     CGEventRef e=CGEventCreateMouseEvent(eventSource,type,point,button);
     if (!e) return;
-    if (phase==0) { strokeNumber=strokeNumber>=INT32_MAX?1:strokeNumber+1; sideEventNumber=strokeNumber; }
-    CGEventSetIntegerValueField(e,kCGMouseEventNumber,sideEventNumber);
+    // Tip and side-button strokes are mutually exclusive.
+    if (phase==0) strokeNumber=strokeNumber>=INT32_MAX?1:strokeNumber+1;
+    CGEventSetIntegerValueField(e,kCGMouseEventNumber,strokeNumber);
     CGEventSetIntegerValueField(e,kCGMouseEventButtonNumber,button);
     CGEventSetIntegerValueField(e,kCGMouseEventClickState,1);
     CGEventSetFlags(e,CGEventGetFlags(e)|kCGEventFlagMaskNonCoalesced);
@@ -327,7 +332,7 @@ static const int64_t PenDeviceID=0x377056a;
     if (!count) return;
     ++packetCount; sampleCount+=count;
     // Timestamp once per report, not once per constituent sample.
-    reportTime=monotonicSeconds();
+    if (enabled && permissionPost && targetValid) reportTime=monotonicSeconds();
     BOOL wasActive=lastPacket!=0;
     for (size_t i=0;i<count;i++) [self processPen:samples[i]];
     if (wasActive!=(lastPacket!=0)) [self refreshStatus];
@@ -340,11 +345,7 @@ static const int64_t PenDeviceID=0x377056a;
         return;
     }
     lastPacket=reportTime;
-    if (!watchdogTimer) {
-        watchdogTimer=[NSTimer timerWithTimeInterval:.25 target:self selector:@selector(watchdog:) userInfo:nil repeats:YES];
-        watchdogTimer.tolerance=.025;
-        [NSRunLoop.mainRunLoop addTimer:watchdogTimer forMode:NSRunLoopCommonModes];
-    }
+    if (!watchdogTimer) watchdogTimer=repeatTimer(self,@selector(watchdog:),.25,.025);
     PenSample sample={p.x,p.y,p.pressure};
     BOOL down=tip_down(p,threshold,pressed);
     unsigned bits=p.buttons;
@@ -352,13 +353,18 @@ static const int64_t PenDeviceID=0x377056a;
     unsigned active=sideArmed?bits:0;
     BOOL sideChanged=active!=sideBits;
     sideBits=active;
-    PenAction wanted=pen_mouse_action(active,buttonOne,buttonTwo,heldMouse);
+    PenAction wanted=active?pen_mouse_action(active,buttonOne,buttonTwo,heldMouse):PenActionNone;
     // Hover repeats and smoothed strokes do not need raw screen mapping.
-    if (!sideChanged && !down && !pressed && heldMouse==PenActionNone &&
-        !suppressTip && hoverValid && pen_same(sample,hoverSample)) return;
-    if (pressed && down && wanted==PenActionNone && heldMouse==PenActionNone && !suppressTip && smoother.strength>0) {
-        // Repeated stationary samples still advance the EMA.
-        [self postSegment:pen_smooth_next(&smoother,sample)];
+    if (!sideChanged && !down && !pressed && heldMouse==PenActionNone && !suppressTip &&
+        hoverValid && pen_same(sample,hoverSample)) return;
+    if (pressed && down && wanted==PenActionNone && heldMouse==PenActionNone && !suppressTip) {
+        // Stationary samples still advance EMA; raw mode skips exact duplicates.
+        if (smoother.strength>0) [self postSegment:pen_smooth_next(&smoother,sample)];
+        else if (!pen_same(smoother.raw,sample)) {
+            smoother.raw=smoother.filtered=smoother.output=sample;
+            lastPoint=[self pointForSample:sample];
+            [self send:kCGEventLeftMouseDragged point:lastPoint sample:sample];
+        }
         return;
     }
     CGPoint pt=[self pointForSample:sample];
@@ -380,28 +386,16 @@ static const int64_t PenDeviceID=0x377056a;
     }
     if (!sideChanged && !down && !pressed && hoverValid && pen_same(sample,hoverSample)) return;
     [self proximity:YES point:pt];
-    if (down && !pressed) {
-        // Snapshot the setting for this stroke so slider changes never jump mid-line.
+    // Continuing tip strokes returned above; button transitions finish the tip.
+    if (down) {
         pen_smooth_begin(&smoother,sample,smoothing);
         [self send:kCGEventMouseMoved point:pt sample:sample];
         [self send:kCGEventLeftMouseDown point:pt sample:sample];
-        lastPoint=pt;
-    } else if (down) {
-        if (smoother.strength>0) {
-            [self postSegment:pen_smooth_next(&smoother,sample)];
-        } else if (!pen_same(smoother.raw,sample)) {
-            smoother.raw=smoother.filtered=smoother.output=sample;
-            [self send:kCGEventLeftMouseDragged point:pt sample:sample];
-            lastPoint=pt;
-        }
-    } else if (pressed) {
-        [self finishTip];
-        [self send:kCGEventMouseMoved point:pt sample:sample];
-        lastPoint=pt;
     } else {
+        if (pressed) [self finishTip];
         [self send:kCGEventMouseMoved point:pt sample:sample];
-        lastPoint=pt;
     }
+    lastPoint=pt;
     pressed=down;
     hoverValid=!down; if (hoverValid) hoverSample=sample;
 }
@@ -479,6 +473,10 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)updateUI:(NSTimer *)sender {
     (void)sender; [self refreshStatus]; [self updateDiagnostics];
 }
+- (void)snapshotDiagnostics:(double)now received:(NSUInteger)received {
+    diagnosticTime=now; diagnosticPackets=packetCount; diagnosticSamples=sampleCount;
+    diagnosticSent=sentCount; diagnosticOverflow=overflowCount; diagnosticReceived=received;
+}
 - (void)updateDiagnostics {
     double now=monotonicSeconds();
     double elapsed=now-diagnosticTime;
@@ -491,17 +489,12 @@ static const int64_t PenDeviceID=0x377056a;
         if (sentCount!=diagnosticSent || delta)
             deliveryLabel.stringValue=[NSString stringWithFormat:@"Последние: отправлено %.0f/с · полотно %.0f/с · очередь %.0f/с",
                 (sentCount-diagnosticSent)/elapsed,delta/elapsed,(overflowCount-diagnosticOverflow)/elapsed];
-        diagnosticTime=now; diagnosticPackets=packetCount; diagnosticSamples=sampleCount;
-        diagnosticSent=sentCount; diagnosticOverflow=overflowCount; diagnosticReceived=received;
+        [self snapshotDiagnostics:now received:received];
     }
 }
 - (void)resolveTarget {
-    [self releasePen]; targetDisplay=CGMainDisplayID();
-    for (NSScreen *s in NSScreen.screens) {
-        CGDirectDisplayID d=screenID(s);
-        if ([selected isEqualToString:screenKey(d)]) { targetDisplay=d; break; }
-    }
-    targetBounds=CGDisplayBounds(targetDisplay);
+    [self releasePen];
+    targetBounds=CGDisplayBounds((CGDirectDisplayID)screens.selectedItem.tag);
     [self updateMapping];
 }
 - (void)updateMapping {
@@ -513,28 +506,29 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)refreshScreens {
     [screens removeAllItems];
     [screens addItemWithTitle:@"Основной монитор (автоматически)"];
-    screens.lastItem.representedObject=MainScreenKey;
+    CGDirectDisplayID mainDisplay=CGMainDisplayID();
+    screens.lastItem.representedObject=MainScreenKey; screens.lastItem.tag=mainDisplay;
     NSInteger index=0;
     NSUInteger screenNumber=0;
     for (NSScreen *s in NSScreen.screens) {
         CGDirectDisplayID d=screenID(s);
         CGRect r=CGDisplayBounds(d);
         NSString *key=screenKey(d);
-        NSString *label=[NSString stringWithFormat:@"%lu. %@ — %.0f × %.0f%@",(unsigned long)++screenNumber,s.localizedName,r.size.width,r.size.height,d==CGMainDisplayID()?@" (основной)":@""];
+        NSString *label=[NSString stringWithFormat:@"%lu. %@ — %.0f × %.0f%@",(unsigned long)++screenNumber,s.localizedName,r.size.width,r.size.height,d==mainDisplay?@" (основной)":@""];
         [screens addItemWithTitle:label];
-        screens.lastItem.representedObject=key;
+        screens.lastItem.representedObject=key; screens.lastItem.tag=d;
         if ([selected isEqualToString:key]) index=screens.numberOfItems-1;
     }
     if (index==0 && ![selected isEqualToString:MainScreenKey]) {
         [screens addItemWithTitle:@"Выбранный недоступен → основной"];
-        screens.lastItem.representedObject=selected; index=screens.numberOfItems-1;
+        screens.lastItem.representedObject=selected; screens.lastItem.tag=mainDisplay; index=screens.numberOfItems-1;
     }
     [screens selectItemAtIndex:index]; [self resolveTarget];
 }
 - (void)screensChanged:(NSNotification *)n { (void)n; [self refreshScreens]; }
 - (void)loadPrefs {
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
-    [d registerDefaults:@{@"Screen":MainScreenKey,@"Enabled":@YES,@"Aspect":@NO,@"Rotate":@NO,@"Threshold":@1,@"NativePressure":@YES,@"Curve":@0,@"Smoothing":@0.55,@"DirectDelivery":@NO,@"SessionDelivery":@YES,@"PenButton1":@1,@"PenButton2":@2}];
+    [d registerDefaults:defaultPrefs()];
     selected=[d stringForKey:@"Screen"] ?: MainScreenKey;
     enabled=[d boolForKey:@"Enabled"]; aspect=[d boolForKey:@"Aspect"]; rotate=[d boolForKey:@"Rotate"];
     nativePressure=[d boolForKey:@"NativePressure"]; curve=(unsigned)MAX(0,MIN(2,[d integerForKey:@"Curve"]));
@@ -544,13 +538,6 @@ static const int64_t PenDeviceID=0x377056a;
     sessionDelivery=[d boolForKey:@"SessionDelivery"];
     buttonOne=pen_action_from_pref([d integerForKey:@"PenButton1"]);
     buttonTwo=pen_action_from_pref([d integerForKey:@"PenButton2"]);
-}
-- (void)savePrefs {
-    NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
-    [d setObject:selected forKey:@"Screen"]; [d setBool:enabled forKey:@"Enabled"];
-    [d setBool:aspect forKey:@"Aspect"]; [d setBool:rotate forKey:@"Rotate"]; [d setInteger:threshold forKey:@"Threshold"];
-    [d setBool:nativePressure forKey:@"NativePressure"]; [d setInteger:curve forKey:@"Curve"]; [d setDouble:smoothing forKey:@"Smoothing"]; [d setBool:directDelivery forKey:@"DirectDelivery"]; [d setBool:sessionDelivery forKey:@"SessionDelivery"];
-    [d setInteger:buttonOne forKey:@"PenButton1"]; [d setInteger:buttonTwo forKey:@"PenButton2"];
 }
 - (void)syncControls {
     enableBox.state=enabled?NSControlStateValueOn:NSControlStateValueOff;
@@ -566,10 +553,13 @@ static const int64_t PenDeviceID=0x377056a;
     smoothSlider.doubleValue=smoothing*100; smoothValue.stringValue=[NSString stringWithFormat:@"%.0f%%",smoothing*100];
     [self refreshStatus];
 }
-- (void)changeScreen:(id)sender { (void)sender; selected=screens.selectedItem.representedObject ?: MainScreenKey; [self resolveTarget]; [self savePrefs]; }
-- (void)changeEnabled:(id)sender { (void)sender; enabled=enableBox.state==NSControlStateValueOn; [self releasePen]; [self savePrefs]; [self refreshStatus]; }
-- (void)toggleEnabled:(id)sender { (void)sender; enabled=!enabled; [self releasePen]; [self savePrefs]; [self syncControls]; }
-- (void)changeMapping:(id)sender { (void)sender; [self releasePen]; aspect=aspectBox.state==NSControlStateValueOn; rotate=rotateBox.state==NSControlStateValueOn; [self updateMapping]; [self savePrefs]; }
+- (void)changeScreen:(id)sender { (void)sender; selected=screens.selectedItem.representedObject ?: MainScreenKey; [self resolveTarget]; [NSUserDefaults.standardUserDefaults setObject:selected forKey:@"Screen"]; }
+- (void)toggleEnabled:(id)sender {
+    enabled=sender==enableBox?enableBox.state==NSControlStateValueOn:!enabled;
+    [self releasePen]; enableBox.state=enabled;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"Enabled"]; [self refreshStatus];
+}
+- (void)changeMapping:(id)sender { (void)sender; [self releasePen]; aspect=aspectBox.state==NSControlStateValueOn; rotate=rotateBox.state==NSControlStateValueOn; [self updateMapping]; NSUserDefaults *d=NSUserDefaults.standardUserDefaults; [d setBool:aspect forKey:@"Aspect"]; [d setBool:rotate forKey:@"Rotate"]; }
 - (void)changeTip:(id)sender {
     (void)sender;
     unsigned value=(unsigned)tipSlider.integerValue; if (threshold==value) return;
@@ -580,10 +570,18 @@ static const int64_t PenDeviceID=0x377056a;
     (void)sender; [self releasePen];
     buttonOne=pen_action_from_pref(buttonOneMenu.selectedItem.tag);
     buttonTwo=pen_action_from_pref(buttonTwoMenu.selectedItem.tag);
-    [self savePrefs]; [self refreshStatus];
+    NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
+    [d setInteger:buttonOne forKey:@"PenButton1"]; [d setInteger:buttonTwo forKey:@"PenButton2"];
+    [self refreshStatus];
 }
-- (void)changeSession:(id)sender { (void)sender; [self releasePen]; sessionDelivery=!sessionDelivery; [self savePrefs]; [self syncControls]; }
-- (void)changeDelivery:(id)sender { (void)sender; [self flushMotion]; directDelivery=!directDelivery; [self savePrefs]; [self syncControls]; }
+- (void)changeSession:(id)sender {
+    (void)sender; [self releasePen]; sessionDelivery=!sessionDelivery; sessionItem.state=sessionDelivery;
+    [NSUserDefaults.standardUserDefaults setBool:sessionDelivery forKey:@"SessionDelivery"]; [self refreshStatus];
+}
+- (void)changeDelivery:(id)sender {
+    (void)sender; [self flushMotion]; directDelivery=!directDelivery; directItem.state=directDelivery;
+    [NSUserDefaults.standardUserDefaults setBool:directDelivery forKey:@"DirectDelivery"]; [self refreshStatus];
+}
 - (void)changeSmoothing:(id)sender {
     (void)sender;
     double value=clamp01(smoothSlider.doubleValue/100); if (smoothing==value) return;
@@ -591,8 +589,14 @@ static const int64_t PenDeviceID=0x377056a;
     [self syncProfile];
     [NSUserDefaults.standardUserDefaults setDouble:smoothing forKey:@"Smoothing"];
 }
-- (void)changePressure:(id)sender { (void)sender; [self releasePen]; nativePressure=nativeBox.state==NSControlStateValueOn; curve=(unsigned)MAX(0,curveMenu.indexOfSelectedItem); [self savePrefs]; [self syncControls]; }
-- (void)reset:(id)sender { (void)sender; [self releasePen]; selected=MainScreenKey; enabled=YES; aspect=NO; rotate=NO; threshold=1; nativePressure=YES; curve=0; smoothing=.55; directDelivery=NO; sessionDelivery=YES; buttonOne=PenActionRight; buttonTwo=PenActionMiddle; [self savePrefs]; [self syncControls]; [self refreshScreens]; }
+- (void)changePressure:(id)sender { (void)sender; [self releasePen]; nativePressure=nativeBox.state==NSControlStateValueOn; curve=(unsigned)MAX(0,curveMenu.indexOfSelectedItem); NSUserDefaults *d=NSUserDefaults.standardUserDefaults; [d setBool:nativePressure forKey:@"NativePressure"]; [d setInteger:curve forKey:@"Curve"]; curveMenu.enabled=nativePressure; [self refreshStatus]; }
+- (void)reset:(id)sender {
+    (void)sender; [self releasePen];
+    NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
+    NSDictionary *defaults=defaultPrefs();
+    for (NSString *key in defaults) [d setObject:defaults[key] forKey:key];
+    [self loadPrefs]; [self syncControls]; [self refreshScreens];
+}
 - (void)requestPermissions:(id)sender {
     (void)sender;
     if (!CGPreflightPostEventAccess()) CGRequestPostEventAccess();
@@ -663,15 +667,11 @@ static const int64_t PenDeviceID=0x377056a;
     if (diagnosticPopover.shown) { [diagnosticPopover close]; return; }
     [diagnosticPopover showRelativeToRect:moreButton.bounds ofView:moreButton preferredEdge:NSRectEdgeMaxY];
     [self refreshStatus]; [self refreshPermissionLabel]; [self updateDiagnostics];
-    if (!uiTimer) {
-        uiTimer=[NSTimer timerWithTimeInterval:.25 target:self selector:@selector(updateUI:) userInfo:nil repeats:YES];
-        uiTimer.tolerance=.05;
-        [NSRunLoop.mainRunLoop addTimer:uiTimer forMode:NSRunLoopCommonModes];
-    }
+    if (!uiTimer) uiTimer=repeatTimer(self,@selector(updateUI:),.25,.05);
 }
 - (void)about:(id)sender { (void)sender; [NSApp orderFrontStandardAboutPanel:nil]; }
 - (void)showMore:(NSButton *)sender {
-    [diagnosticPopover close]; [self syncControls];
+    [diagnosticPopover close];
     NSMenu *menu=sender.menu;
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,0) inView:sender];
 }
@@ -697,7 +697,7 @@ static const int64_t PenDeviceID=0x377056a;
     heading.font=[NSFont systemFontOfSize:25 weight:NSFontWeightBold];
     statusLabel=[self label:@"Ожидание планшета" frame:NSMakeRect(82,646,350,20) parent:v];
     statusLabel.font=[NSFont systemFontOfSize:12];
-    enableBox=[self toggle:@"Перо" frame:NSMakeRect(397,674,105,24) action:@selector(changeEnabled:) parent:v];
+    enableBox=[self toggle:@"Перо" frame:NSMakeRect(397,674,105,24) action:@selector(toggleEnabled:) parent:v];
     moreButton=[self button:@"⋯" frame:NSMakeRect(503,670,39,30) action:@selector(showMore:) parent:v];
     moreButton.toolTip=@"Дополнительные настройки"; [moreButton setAccessibilityLabel:@"Дополнительные настройки"];
     NSMenu *more=[[NSMenu alloc] initWithTitle:@"Дополнительно"]; more.autoenablesItems=NO;
@@ -746,7 +746,7 @@ static const int64_t PenDeviceID=0x377056a;
     [screens setAccessibilityLabel:@"Монитор"];
     aspectBox=[self toggle:@"Сохранять пропорции" frame:NSMakeRect(18,15,250,24) action:@selector(changeMapping:) parent:display];
     rotateBox=[self toggle:@"Поворот на 180°" frame:NSMakeRect(270,15,239,24) action:@selector(changeMapping:) parent:display];
-    NSTextField *foot=[self label:@"MiniPen 0.11 · Работает после закрытия окна" frame:NSMakeRect(22,4,515,16) parent:v];
+    NSTextField *foot=[self label:[NSString stringWithFormat:@"MiniPen %@ · Работает после закрытия окна",[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]] frame:NSMakeRect(22,4,515,16) parent:v];
     foot.font=[NSFont systemFontOfSize:10]; foot.textColor=NSColor.secondaryLabelColor;
 
     diagnosticPopover=[[NSPopover alloc] init]; diagnosticPopover.behavior=NSPopoverBehaviorTransient; diagnosticPopover.animates=NO; diagnosticPopover.delegate=self;
@@ -777,26 +777,23 @@ static const int64_t PenDeviceID=0x377056a;
 #pragma clang diagnostic pop
     }
     [window makeKeyAndOrderFront:nil];
-    if (!wasVisible || !diagnosticTime) {
-        diagnosticTime=monotonicSeconds(); diagnosticPackets=packetCount; diagnosticSamples=sampleCount;
-        diagnosticSent=sentCount; diagnosticOverflow=overflowCount; diagnosticReceived=testView.received;
-    }
+    if (!wasVisible || !diagnosticTime) [self snapshotDiagnostics:monotonicSeconds() received:testView.received];
     [self poll:nil];
 }
 - (void)popoverDidClose:(NSNotification *)n {
     (void)n; [uiTimer invalidate]; uiTimer=nil;
 }
 - (void)windowWillClose:(NSNotification *)n {
-    (void)n; [diagnosticPopover close]; [uiTimer invalidate]; uiTimer=nil;
+    [diagnosticPopover close]; [self popoverDidClose:n];
 }
 - (void)makeMenu {
     statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSImage *img=[NSImage imageWithSystemSymbolName:@"pencil.tip" accessibilityDescription:@"MiniPen"];
     if (img) { img.template=YES; statusItem.button.image=img; } else statusItem.button.title=@"Pen";
     NSMenu *menu=[[NSMenu alloc] init];
-    NSMenuItem *settings=[menu addItemWithTitle:@"Настройки MiniPen…" action:@selector(showSettings:) keyEquivalent:@""]; settings.target=self;
-    pauseItem=[menu addItemWithTitle:@"Приостановить перо" action:@selector(toggleEnabled:) keyEquivalent:@""]; pauseItem.target=self;
-    NSMenuItem *re=[menu addItemWithTitle:@"Переподключить" action:@selector(reconnect:) keyEquivalent:@""]; re.target=self;
+    [self menuItem:@"Настройки MiniPen…" action:@selector(showSettings:) symbol:nil menu:menu];
+    pauseItem=[self menuItem:@"Приостановить перо" action:@selector(toggleEnabled:) symbol:nil menu:menu];
+    [self menuItem:@"Переподключить" action:@selector(reconnect:) symbol:nil menu:menu];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *quit=[menu addItemWithTitle:@"Выйти из MiniPen" action:@selector(terminate:) keyEquivalent:@"q"]; quit.target=NSApp;
     statusItem.menu=menu;
@@ -810,9 +807,7 @@ static const int64_t PenDeviceID=0x377056a;
     [self makeWindow]; [self makeMenu]; [self syncControls]; [self refreshScreens];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [self startHID];
-    permissionTimer=[NSTimer timerWithTimeInterval:2.0 target:self selector:@selector(poll:) userInfo:nil repeats:YES];
-    permissionTimer.tolerance=.25;
-    [NSRunLoop.mainRunLoop addTimer:permissionTimer forMode:NSRunLoopCommonModes];
+    permissionTimer=repeatTimer(self,@selector(poll:),2,.25);
     [self showSettings:nil];
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag { (void)app; (void)flag; [self showSettings:nil]; return YES; }
