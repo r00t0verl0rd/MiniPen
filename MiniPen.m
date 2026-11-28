@@ -33,7 +33,7 @@ static CGDirectDisplayID screenID(NSScreen *s) {
 - (BOOL)isFlipped { return YES; }
 - (void)clear {
     _ink=[NSBezierPath bezierPath]; _ink.lineWidth=2.5;
-    _ink.lineCapStyle=NSRoundLineCapStyle; _ink.lineJoinStyle=NSRoundLineJoinStyle;
+    _ink.lineCapStyle=NSLineCapStyleRound; _ink.lineJoinStyle=NSLineJoinStyleRound;
     _received=0; _points=0; _drawing=NO; self.needsDisplay=YES;
 }
 - (void)mouseDown:(NSEvent *)e {
