@@ -90,7 +90,7 @@ static inline bool tip_down(Pen p, unsigned threshold, bool held) {
 
 /* Strength controls both spatial low-pass filtering and corner rounding.
  * No look-ahead: the current hardware sample is processed immediately.
- * At 100%, alpha=.35 (roughly 1.86 samples of EMA lag on a straight ramp),
+ * At 100%, alpha=.28 (roughly 2.57 samples of EMA lag on a straight ramp),
  * plus .5 sample of corner rounding. At 0%, position and pressure bypass
  * the filter. Pressure is never passed through the position low-pass.
  * On pen-up, the final curve ends at the last actual contact sample. */
@@ -103,7 +103,7 @@ static inline PenSample pen_lerp(PenSample a, PenSample b, double t) {
 }
 static inline void pen_smooth_begin(PenSmoother *s, PenSample p, double strength) {
     double k=clamp01(strength);
-    *s=(PenSmoother){p,p,p,k,1.0-.65*k*k,.5*k};
+    *s=(PenSmoother){p,p,p,k,1.0-.72*k*k,.5*k};
 }
 static inline PenSegment pen_smooth_next(PenSmoother *s, PenSample p) {
     if (s->strength==0) {
@@ -133,12 +133,13 @@ static inline bool pen_same(PenSample a, PenSample b) {
 }
 /* For a quadratic curve the maximum deviation from a chord is
  * |start - 2*control + end| / (4*n*n) per coordinate.
- * Bound error to 0.5 screen point per axis and 16 raw pressure units,
- * unless the hard cap of eight events is reached. */
+ * Tighten the spatial error from 0.5 to 0.125 screen point per axis
+ * as smoothing increases. Pressure tolerance remains 16 raw units.
+ * The existing hard cap of eight events still bounds work. */
 static inline unsigned pen_segment_steps(PenPoint a, PenPoint b, PenPoint c,
-                                         PenSegment seg, bool native_pressure) {
+                                         PenSegment seg, bool native_pressure, double strength) {
     double error=fmax(fabs((a.x-b.x)+(c.x-b.x)),
-                      fabs((a.y-b.y)+(c.y-b.y)))*.5;
+                      fabs((a.y-b.y)+(c.y-b.y)))*.5*(1.0+3.0*strength*strength);
     if (native_pressure)
         error=fmax(error,fabs((seg.start.pressure-seg.control.pressure)+
                               (seg.end.pressure-seg.control.pressure))/64.0);

@@ -64,10 +64,10 @@ int main(void) {
     assert(close_to(mid.x,50) && close_to(mid.pressure,200));
     pen_smooth_begin(&s,a,1);
     seg=pen_smooth_next(&s,b);
-    assert(close_to(seg.end.x,17.5) && seg.end.y==0 && seg.end.pressure==200);
+    assert(close_to(seg.end.x,14) && seg.end.y==0 && seg.end.pressure==200);
     seg=pen_smooth_next(&s,c);
-    assert(close_to(seg.start.x,17.5) && close_to(seg.control.x,35));
-    assert(close_to(seg.end.x,46.375) && close_to(seg.end.y,17.5));
+    assert(close_to(seg.start.x,14) && close_to(seg.control.x,28));
+    assert(close_to(seg.end.x,38.08) && close_to(seg.end.y,14));
     assert(close_to(seg.end.pressure,400));
     seg=pen_smooth_finish(&s);
     assert(seg.end.x==100 && seg.end.y==100 && seg.end.pressure==500);
@@ -104,14 +104,24 @@ int main(void) {
     assert(pen_same(a,a) && !pen_same(a,b));
     PenSegment line={a,{50,0,200},b};
     PenPoint pa={0,0},pb={50,0},pc={100,0};
-    assert(pen_segment_steps(pa,pb,pc,line,true)==1);
+    assert(pen_segment_steps(pa,pb,pc,line,true,0)==1);
     pb=(PenPoint){50,8};
-    assert(pen_segment_steps(pa,pb,pc,line,true)==3);
+    assert(pen_segment_steps(pa,pb,pc,line,true,0)==3);
+    assert(pen_segment_steps(pa,pb,pc,line,true,.55)==4);
+    assert(pen_segment_steps(pa,pb,pc,line,true,1)==6);
+    // Higher strength must increase sampling on curved geometry, not straight lines.
+    assert(pen_segment_steps(pa,(PenPoint){50,0},pc,line,true,1)==1);
+    for (unsigned i=0;i<=100;i++) {
+        double strength=i/100.0;
+        unsigned n=pen_segment_steps(pa,pb,pc,line,false,strength);
+        assert(n>=3 && n<=8);
+    }
     pb=(PenPoint){50,1000};
-    assert(pen_segment_steps(pa,pb,pc,line,true)==8);
+    assert(pen_segment_steps(pa,pb,pc,line,true,0)==8);
     pb=(PenPoint){50,0}; line.control.pressure=500;
-    assert(pen_segment_steps(pa,pb,pc,line,false)==1);
-    assert(pen_segment_steps(pa,pb,pc,line,true)==4);
+    assert(pen_segment_steps(pa,pb,pc,line,false,0)==1);
+    assert(pen_segment_steps(pa,pb,pc,line,true,0)==4);
+    assert(pen_segment_steps(pa,pb,pc,line,true,1)==4);
     PenQueue fifo={0}; PenMotion popped;
     assert(!pen_queue_pop(&fifo,&popped));
     for (unsigned i=0;i<PEN_QUEUE_CAPACITY;i++)
@@ -126,7 +136,7 @@ int main(void) {
         double error=i/10.0;
         PenPoint zero={0,0}, control={0,error};
         unsigned expected=(unsigned)fmin(8,fmax(1,ceil(sqrt(error))));
-        assert(pen_segment_steps(zero,control,zero,line,false)==expected);
+        assert(pen_segment_steps(zero,control,zero,line,false,0)==expected);
     }
     assert(clamp01(NAN)==0 && clamp01(-1)==0 && clamp01(2)==1 && clamp01(.5)==.5);
     uint8_t frame[8]={0xe0,10,0,20,0,0,0,0};
