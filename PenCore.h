@@ -56,13 +56,7 @@ static inline size_t decode_pen_report(unsigned id, const uint8_t *b, size_t n,
     }
     return count;
 }
-/* Retain a single-sample helper for existing unit tests/callers. */
-static inline bool decode_pen(unsigned id,const uint8_t *b,size_t n,Pen *p) {
-    Pen samples[PEN_REPORT_SAMPLES];
-    if (!p || !decode_pen_report(id,b,n,samples)) return false;
-    *p=samples[0]; return true;
-}
-static inline double clamp01(double x) { return fmin(1.0, fmax(0.0, x)); }
+static inline double clamp01(double x) { return !(x>0.0)?0.0:x<1.0?x:1.0; }
 /* 0 = linear, 1 = soft (lighter hand), 2 = firm. */
 static inline double shaped_pressure(unsigned raw, unsigned curve) {
     double n=clamp01(raw/4095.0);
@@ -87,9 +81,6 @@ static inline PenMapping pen_mapping(double w, double h, bool aspect, bool rotat
 }
 static inline PenPoint pen_map(PenMapping m, double x, double y) {
     return (PenPoint){clamp01(x*m.sx+m.ox),clamp01(y*m.sy+m.oy)};
-}
-static inline PenPoint map_pen(double x, double y, double w, double h, bool aspect, bool rotate) {
-    return pen_map(pen_mapping(w,h,aspect,rotate),x,y);
 }
 static inline bool tip_down(Pen p, unsigned threshold, bool held) {
     if (!p.near || p.pressure==0) return false;
@@ -151,19 +142,24 @@ static inline unsigned pen_segment_steps(PenPoint a, PenPoint b, PenPoint c,
     if (native_pressure)
         error=fmax(error,fabs((seg.start.pressure-seg.control.pressure)+
                               (seg.end.pressure-seg.control.pressure))/64.0);
-    if (error<=1.0) return 1;
-    if (error>=64.0) return 8;
-    return (unsigned)ceil(sqrt(error));
+    // Exact ceil(sqrt(error)) capped at eight, without sqrt/ceil.
+    if (error<=16.0) {
+        if (error<=4.0) return error<=1.0?1:2;
+        return error<=9.0?3:4;
+    }
+    if (error<=36.0) return error<=25.0?5:6;
+    return error<=49.0?7:8;
 }
 /* Fixed FIFO: no heap allocation, bounded pending motion. */
 enum { PEN_QUEUE_CAPACITY=6 };
-typedef struct { PenSample samples[PEN_QUEUE_CAPACITY]; unsigned head,count; } PenQueue;
-static inline bool pen_queue_push(PenQueue *q, PenSample p) {
+typedef struct { PenSample sample; PenPoint point; } PenMotion;
+typedef struct { PenMotion samples[PEN_QUEUE_CAPACITY]; unsigned head,count; } PenQueue;
+static inline bool pen_queue_push(PenQueue *q, PenMotion p) {
     if (q->count==PEN_QUEUE_CAPACITY) return false;
     q->samples[(q->head+q->count)%PEN_QUEUE_CAPACITY]=p; ++q->count;
     return true;
 }
-static inline bool pen_queue_pop(PenQueue *q, PenSample *p) {
+static inline bool pen_queue_pop(PenQueue *q, PenMotion *p) {
     if (!q->count) return false;
     *p=q->samples[q->head]; q->head=(q->head+1)%PEN_QUEUE_CAPACITY; --q->count;
     return true;

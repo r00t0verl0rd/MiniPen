@@ -2,6 +2,14 @@
 #include <assert.h>
 #include <stdio.h>
 static bool close_to(double a,double b) { return fabs(a-b)<1e-8; }
+static bool decode_pen(unsigned id,const uint8_t *b,size_t n,Pen *p) {
+    Pen samples[PEN_REPORT_SAMPLES];
+    if (!decode_pen_report(id,b,n,samples)) return false;
+    *p=samples[0]; return true;
+}
+static PenPoint map_pen(double x,double y,double w,double h,bool aspect,bool rotate) {
+    return pen_map(pen_mapping(w,h,aspect,rotate),x,y);
+}
 int main(void) {
     Pen p;
     const uint8_t sample[]={0x81,0xe1,0x8a,0x1c,0x25,0x0e,0x60,0x07,0x06};
@@ -104,16 +112,23 @@ int main(void) {
     pb=(PenPoint){50,0}; line.control.pressure=500;
     assert(pen_segment_steps(pa,pb,pc,line,false)==1);
     assert(pen_segment_steps(pa,pb,pc,line,true)==4);
-    PenQueue fifo={0}; PenSample popped;
+    PenQueue fifo={0}; PenMotion popped;
     assert(!pen_queue_pop(&fifo,&popped));
     for (unsigned i=0;i<PEN_QUEUE_CAPACITY;i++)
-        assert(pen_queue_push(&fifo,(PenSample){i,0,100}));
-    assert(!pen_queue_push(&fifo,b));
-    assert(pen_queue_pop(&fifo,&popped) && popped.x==0);
-    assert(pen_queue_push(&fifo,(PenSample){6,0,100}));
+        assert(pen_queue_push(&fifo,(PenMotion){{i,0,100},{i*2.0,42}}));
+    assert(!pen_queue_push(&fifo,(PenMotion){b,{100,100}}));
+    assert(pen_queue_pop(&fifo,&popped) && popped.sample.x==0 && popped.point.y==42);
+    assert(pen_queue_push(&fifo,(PenMotion){{6,0,100},{12,42}}));
     for (unsigned i=1;i<=PEN_QUEUE_CAPACITY;i++)
-        assert(pen_queue_pop(&fifo,&popped) && popped.x==i);
+        assert(pen_queue_pop(&fifo,&popped) && popped.sample.x==i && popped.point.x==i*2.0);
     assert(!pen_queue_pop(&fifo,&popped));
+    for (unsigned i=0;i<=800;i++) {
+        double error=i/10.0;
+        PenPoint zero={0,0}, control={0,error};
+        unsigned expected=(unsigned)fmin(8,fmax(1,ceil(sqrt(error))));
+        assert(pen_segment_steps(zero,control,zero,line,false)==expected);
+    }
+    assert(clamp01(NAN)==0 && clamp01(-1)==0 && clamp01(2)==1 && clamp01(.5)==.5);
     uint8_t frame[8]={0xe0,10,0,20,0,0,0,0};
     assert(decode_pen_frame(frame,&p) && p.buttons==0 && !p.down);
     frame[0]=0xe2; assert(decode_pen_frame(frame,&p) && p.buttons==1 && !p.down);

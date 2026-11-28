@@ -19,6 +19,9 @@ done
 /usr/bin/iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 cp Info.plist "$app/Contents/Info.plist"
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
+# Validate the portable driver core before building the app.
+xcrun clang -std=c11 -O2 -Wall -Wextra -Werror test_core.c -lm -o "$stage/test_core"
+"$stage/test_core"
 xcrun clang -arch "$(uname -m)" -fobjc-arc -mmacosx-version-min=12.0 -O2 -Wall -Wextra MiniPen.m \
   -framework Cocoa -framework IOKit -framework ApplicationServices -Wl,-dead_strip \
   -o "$app/Contents/MacOS/MiniPen"
