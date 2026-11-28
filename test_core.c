@@ -25,5 +25,24 @@ int main(void) {
     assert(shaped_pressure(2048,1)>shaped_pressure(2048,0));
     assert(shaped_pressure(2048,2)<shaped_pressure(2048,0));
     assert(shaped_pressure(4096,2)==1);
+    PenSmoother s;
+    PenSample a={0,0,100}, b={100,0,300}, c={100,100,500};
+    pen_smooth_begin(&s,a,0);
+    PenSegment seg=pen_smooth_next(&s,b);
+    assert(seg.end.x==100 && seg.end.y==0 && seg.end.pressure==300);
+    pen_smooth_begin(&s,a,1);
+    seg=pen_smooth_next(&s,b);
+    assert(seg.start.x==0 && seg.end.x==50 && seg.end.pressure==200);
+    seg=pen_smooth_next(&s,c);
+    PenSample mid=pen_segment_at(seg,.5);
+    assert(close_to(mid.x,87.5) && close_to(mid.y,12.5) && close_to(mid.pressure,300));
+    assert(seg.start.x==50 && seg.end.x==100 && seg.end.y==50);
+    seg=pen_smooth_finish(&s);
+    assert(seg.end.x==100 && seg.end.y==100 && seg.end.pressure==500);
+    mid=pen_segment_at(seg,1); assert(mid.x==100 && mid.y==100);
+    pen_smooth_begin(&s,c,.55);
+    seg=pen_smooth_finish(&s); assert(seg.start.x==seg.end.x && seg.start.y==seg.end.y);
+    pen_smooth_begin(&s,a,.55);
+    seg=pen_smooth_next(&s,b); assert(close_to(seg.end.x,72.5));
     puts("Core tests passed"); return 0;
 }

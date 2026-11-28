@@ -28,7 +28,7 @@ static inline double shaped_pressure(unsigned raw, unsigned curve) {
     return n;
 }
 typedef struct { double x,y; } PenPoint;
-static inline PenPoint map_pen(unsigned x, unsigned y, double w, double h, bool aspect, bool rotate) {
+static inline PenPoint map_pen(double x, double y, double w, double h, bool aspect, bool rotate) {
     double aw=15200.0, ah=9500.0;
     double px=rotate ? aw-x : x, py=rotate ? ah-y : y;
     double cw=aw, ch=ah;
@@ -42,5 +42,33 @@ static inline bool tip_down(Pen p, unsigned threshold, bool held) {
     if (!p.near || p.pressure==0) return false;
     unsigned cutoff=held ? (threshold*3)/4 : threshold;
     return p.pressure >= (cutoff ? cutoff : 1);
+}
+
+/* Streaming quadratic corner rounding. The endpoint trails the newest
+ * sample by at most half a sample interval; flush it on pen-up.
+ * Interpolate pressure with the same weights as position. */
+typedef struct { double x,y,pressure; } PenSample;
+typedef struct { PenSample raw, output; double strength; } PenSmoother;
+typedef struct { PenSample start, control, end; } PenSegment;
+static inline PenSample pen_lerp(PenSample a, PenSample b, double t) {
+    return (PenSample){a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t,
+                       a.pressure+(b.pressure-a.pressure)*t};
+}
+static inline void pen_smooth_begin(PenSmoother *s, PenSample p, double strength) {
+    *s=(PenSmoother){p,p,clamp01(strength)};
+}
+static inline PenSegment pen_smooth_next(PenSmoother *s, PenSample p) {
+    PenSegment seg={s->output,s->raw,pen_lerp(p,s->raw,s->strength*.5)};
+    s->raw=p; s->output=seg.end;
+    return seg;
+}
+static inline PenSegment pen_smooth_finish(PenSmoother *s) {
+    PenSegment seg={s->output,pen_lerp(s->output,s->raw,.5),s->raw};
+    s->output=s->raw;
+    return seg;
+}
+static inline PenSample pen_segment_at(PenSegment seg, double t) {
+    return pen_lerp(pen_lerp(seg.start,seg.control,t),
+                    pen_lerp(seg.control,seg.end,t),t);
 }
 #endif

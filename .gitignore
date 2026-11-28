@@ -1,0 +1,13 @@
+# macOS metadata
+.DS_Store
+
+# Build products
+*.app/
+*.dSYM/
+*.o
+/build/
+/test_core
+
+# Local Xcode settings
+xcuserdata/
+*.xcuserstate
