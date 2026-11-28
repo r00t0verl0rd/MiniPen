@@ -71,6 +71,25 @@ int main(void) {
     assert(shaped_pressure(2048,1)>shaped_pressure(2048,0));
     assert(shaped_pressure(2048,2)<shaped_pressure(2048,0));
     assert(shaped_pressure(4096,2)==1);
+    double table[PEN_PRESSURE_MAX+1];
+    const double neutral[3]={.25,.5,.75};
+    for (unsigned mode=0;mode<3;mode++) {
+        pen_pressure_table(table,mode,neutral);
+        for (unsigned i=0;i<=PEN_PRESSURE_MAX;i++) assert(table[i]==shaped_pressure(i,mode));
+    }
+    pen_pressure_table(table,PEN_CURVE_CUSTOM,neutral);
+    for (unsigned i=0;i<=PEN_PRESSURE_MAX;i++) assert(close_to(table[i],i/(double)PEN_PRESSURE_MAX));
+    const double custom[][3]={{.35,.5,.65},{0,0,1},{1,1,1},{0,0,0},{.9,.2,.1},{-.5,.3,2}};
+    for (unsigned k=0;k<sizeof custom/sizeof custom[0];k++) {
+        pen_pressure_table(table,PEN_CURVE_CUSTOM,custom[k]);
+        assert(table[0]==0 && table[PEN_PRESSURE_MAX]==1);
+        for (unsigned i=1;i<=PEN_PRESSURE_MAX;i++) {
+            assert(table[i]>=table[i-1]-1e-12 && table[i]>=0 && table[i]<=1);
+        }
+        assert(pen_pressure_lookup(table,9999)==1);
+    }
+    pen_pressure_table(table,PEN_CURVE_CUSTOM,custom[0]);
+    assert(fabs(table[1024]-.35)<.001 && fabs(table[2048]-.5)<.001 && fabs(table[3071]-.65)<.001);
     PenSmoother s;
     PenSample a={0,0,100}, b={100,0,300}, c={100,100,500};
     pen_smooth_begin(&s,a,0);

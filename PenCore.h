@@ -82,7 +82,36 @@ static inline PenMapping pen_mapping(double w, double h, bool aspect, bool rotat
 static inline PenPoint pen_map(PenMapping m, double x, double y) {
     return (PenPoint){clamp01(x*m.sx+m.ox),clamp01(y*m.sy+m.oy)};
 }
-enum { PEN_TIP_MAX=1024, PEN_PRESSURE_MAX=4095 };
+enum { PEN_TIP_MAX=1024, PEN_PRESSURE_MAX=4095, PEN_CURVE_CUSTOM=3 };
+/* Three adjustable output anchors at 25%, 50%, 75% of raw pressure.
+ * Monotone cubic Hermite interpolation: no reversals or overshoot.
+ * Build only when preferences change; the event path is a table lookup. */
+static inline void pen_pressure_table(double table[PEN_PRESSURE_MAX+1],
+                                      unsigned curve, const double anchors[3]) {
+    if (curve!=PEN_CURVE_CUSTOM) {
+        for (unsigned i=0;i<=PEN_PRESSURE_MAX;i++) table[i]=shaped_pressure(i,curve);
+        return;
+    }
+    double y[5]={0,clamp01(anchors[0]),clamp01(anchors[1]),clamp01(anchors[2]),1};
+    for (unsigned i=2;i<4;i++) if (y[i]<y[i-1]) y[i]=y[i-1];
+    double d[4], slope[5];
+    for (unsigned i=0;i<4;i++) d[i]=y[i+1]-y[i];
+    slope[0]=d[0]; slope[4]=d[3];
+    for (unsigned i=1;i<4;i++)
+        slope[i]=(d[i-1]>0 && d[i]>0)?2*d[i-1]*d[i]/(d[i-1]+d[i]):0;
+    for (unsigned i=0;i<PEN_PRESSURE_MAX;i++) {
+        double x=4.0*i/PEN_PRESSURE_MAX;
+        unsigned j=(unsigned)x;
+        double u=x-j, u2=u*u, u3=u2*u;
+        double v=(2*u3-3*u2+1)*y[j]+(u3-2*u2+u)*slope[j]
+                 +(-2*u3+3*u2)*y[j+1]+(u3-u2)*slope[j+1];
+        table[i]=fmin(y[j+1],fmax(y[j],v));
+    }
+    table[PEN_PRESSURE_MAX]=1;
+}
+static inline double pen_pressure_lookup(const double table[PEN_PRESSURE_MAX+1], unsigned raw) {
+    return table[raw<=PEN_PRESSURE_MAX?raw:PEN_PRESSURE_MAX];
+}
 /* UI-only cubic scale: more slider travel for light contact, same raw range. */
 static inline unsigned pen_tip_from_slider(double position) {
     double t=clamp01(position);
