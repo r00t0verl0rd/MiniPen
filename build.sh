@@ -34,10 +34,13 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # Build the native macOS icon before signing, with no runtime dependencies.
 iconset="$stage/MiniPen.iconset"
 mkdir -p "$iconset"
-# The source artwork occupies 193x199 of its 256x256 canvas.
-# Trim excessive transparent padding before macOS applies its own icon layout.
+# Build one opaque, centered macOS icon shape rather than nesting a
+# pre-rounded image inside the system's legacy-icon wrapper.
 iconSource="$stage/AppIcon.png"
-/usr/bin/sips -c 206 206 Resources/AppIcon.png --out "$iconSource" >/dev/null
+xcrun clang -std=c11 -O2 -Wall -Wextra -Werror Resources/prepare-icon.c \
+  -framework CoreFoundation -framework CoreGraphics -framework ImageIO \
+  -o "$stage/prepare-icon"
+"$stage/prepare-icon" Resources/AppIcon.png "$iconSource"
 for size in 16 32 128 256 512; do
   /usr/bin/sips -z "$size" "$size" "$iconSource" --out "$iconset/icon_${size}x${size}.png" >/dev/null
   retina=$((size * 2))
