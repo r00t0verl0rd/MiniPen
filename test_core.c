@@ -52,20 +52,43 @@ int main(void) {
     pen_smooth_begin(&s,a,0);
     PenSegment seg=pen_smooth_next(&s,b);
     assert(seg.end.x==100 && seg.end.y==0 && seg.end.pressure==300);
+    PenSample mid=pen_segment_at(seg,.5);
+    assert(close_to(mid.x,50) && close_to(mid.pressure,200));
     pen_smooth_begin(&s,a,1);
     seg=pen_smooth_next(&s,b);
-    assert(seg.start.x==0 && seg.end.x==50 && seg.end.pressure==200);
+    assert(close_to(seg.end.x,17.5) && seg.end.y==0 && seg.end.pressure==200);
     seg=pen_smooth_next(&s,c);
-    PenSample mid=pen_segment_at(seg,.5);
-    assert(close_to(mid.x,87.5) && close_to(mid.y,12.5) && close_to(mid.pressure,300));
-    assert(seg.start.x==50 && seg.end.x==100 && seg.end.y==50);
+    assert(close_to(seg.start.x,17.5) && close_to(seg.control.x,35));
+    assert(close_to(seg.end.x,46.375) && close_to(seg.end.y,17.5));
+    assert(close_to(seg.end.pressure,400));
     seg=pen_smooth_finish(&s);
     assert(seg.end.x==100 && seg.end.y==100 && seg.end.pressure==500);
     mid=pen_segment_at(seg,1); assert(mid.x==100 && mid.y==100);
     pen_smooth_begin(&s,c,.55);
-    seg=pen_smooth_finish(&s); assert(seg.start.x==seg.end.x && seg.start.y==seg.end.y);
-    pen_smooth_begin(&s,a,.55);
-    seg=pen_smooth_next(&s,b); assert(close_to(seg.end.x,72.5));
+    seg=pen_smooth_finish(&s); assert(pen_same(seg.start,seg.end));
+    // An identical alternating-jitter input must produce increasingly
+    // smaller lateral deviations as strength rises.
+    const double strengths[]={0,.25,.55,.75,1};
+    double previous=1e9;
+    for (unsigned k=0;k<5;k++) {
+        pen_smooth_begin(&s,(PenSample){0,0,100},strengths[k]);
+        double total=0;
+        for (unsigned i=1;i<=40;i++) {
+            PenSample raw={i*20.0,(i%2)?10:-10,100+i};
+            seg=pen_smooth_next(&s,raw);
+            assert(seg.end.x>=seg.start.x && seg.end.x<=raw.x);
+            if (i>10) total+=fabs(seg.end.y);
+            if (!k) assert(pen_same(seg.end,raw));
+            assert(close_to(s.filtered.pressure,raw.pressure));
+        }
+        assert(total<previous);
+        previous=total;
+        PenSample last=s.raw;
+        seg=pen_smooth_finish(&s);
+        assert(pen_same(seg.end,last));
+        assert(pen_same(s.output,last));
+        seg=pen_smooth_finish(&s); assert(pen_same(seg.start,seg.end));
+    }
     PenMapping map=pen_mapping(1920,1080,true,true);
     q=pen_map(map,7600,4750); assert(close_to(q.x,.5)&&close_to(q.y,.5));
     q=pen_map(map,0,0); assert(close_to(q.x,1)&&close_to(q.y,1));

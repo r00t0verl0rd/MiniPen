@@ -367,7 +367,7 @@ static const int64_t PenDeviceID=0x377056a;
         if (smoother.strength>0) {
             [self postSegment:pen_smooth_next(&smoother,sample)];
         } else if (!pen_same(smoother.raw,sample)) {
-            smoother.raw=sample;
+            smoother.raw=smoother.filtered=smoother.output=sample;
             [self send:kCGEventLeftMouseDragged point:pt sample:sample];
             lastPoint=pt;
         }
@@ -376,9 +376,11 @@ static const int64_t PenDeviceID=0x377056a;
             PenSegment tail=pen_smooth_finish(&smoother);
             if (tail.start.x!=tail.end.x || tail.start.y!=tail.end.y ||
                 tail.start.pressure!=tail.end.pressure) [self postSegment:tail];
-            [self send:kCGEventLeftMouseUp point:lastPoint sample:smoother.raw];
-            [self send:kCGEventMouseMoved point:pt sample:sample];
-        } else [self send:kCGEventLeftMouseUp point:pt sample:sample];
+        }
+        // Both modes release at the last actual contact, never at a
+        // subsequent zero-pressure hover point (which can add a stray line).
+        [self send:kCGEventLeftMouseUp point:lastPoint sample:smoother.raw];
+        [self send:kCGEventMouseMoved point:pt sample:sample];
         lastPoint=pt;
     } else {
         [self send:kCGEventMouseMoved point:pt sample:sample];
@@ -668,7 +670,7 @@ static const int64_t PenDeviceID=0x377056a;
     NSView *pen=[self card:NSMakeRect(18,420,524,212) title:@"Перо и письмо" symbol:@"pencil.tip" parent:v];
     [self label:@"Сглаживание" frame:NSMakeRect(18,141,148,20) parent:pen];
     smoothSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,137,284,27)];
-    smoothSlider.minValue=0; smoothSlider.maxValue=100; smoothSlider.continuous=YES; smoothSlider.target=self; smoothSlider.action=@selector(changeSmoothing:); [pen addSubview:smoothSlider];
+    smoothSlider.minValue=0; smoothSlider.maxValue=100; smoothSlider.continuous=YES; smoothSlider.toolTip=@"0% — исходные координаты. Чем выше значение, тем сильнее стабилизация траектории; на максимуме возможна небольшая задержка и округление деталей."; smoothSlider.target=self; smoothSlider.action=@selector(changeSmoothing:); [pen addSubview:smoothSlider];
     smoothValue=[self label:@"55%" frame:NSMakeRect(465,141,42,20) parent:pen]; smoothValue.alignment=NSTextAlignmentRight;
     profileControl=[NSSegmentedControl segmentedControlWithLabels:@[@"Точно",@"Письмо",@"Плавно"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(preset:)];
     profileControl.frame=NSMakeRect(174,104,333,28); [pen addSubview:profileControl];
@@ -680,7 +682,7 @@ static const int64_t PenDeviceID=0x377056a;
     tipSlider=[[NSSlider alloc] initWithFrame:NSMakeRect(174,35,284,27)];
     tipSlider.minValue=1; tipSlider.maxValue=1024; tipSlider.continuous=YES; tipSlider.target=self; tipSlider.action=@selector(changeTip:); [pen addSubview:tipSlider];
     tipValue=[self label:@"1" frame:NSMakeRect(465,39,42,20) parent:pen]; tipValue.alignment=NSTextAlignmentRight;
-    NSTextField *hint=[self label:@"Меньше порог — легче касание. Сглаживание со следующего штриха." frame:NSMakeRect(18,13,488,17) parent:pen];
+    NSTextField *hint=[self label:@"0% — без фильтра · 100% — стабилизация. Со следующего штриха." frame:NSMakeRect(18,13,488,17) parent:pen];
     hint.font=[NSFont systemFontOfSize:11]; hint.textColor=NSColor.secondaryLabelColor;
 
     NSView *buttons=[self card:NSMakeRect(18,300,524,108) title:@"Кнопки пера" symbol:@"computermouse" parent:v];
@@ -699,7 +701,7 @@ static const int64_t PenDeviceID=0x377056a;
     [screens setAccessibilityLabel:@"Монитор"];
     aspectBox=[self toggle:@"Сохранять пропорции" frame:NSMakeRect(18,15,250,24) action:@selector(changeMapping:) parent:display];
     rotateBox=[self toggle:@"Поворот на 180°" frame:NSMakeRect(270,15,239,24) action:@selector(changeMapping:) parent:display];
-    NSTextField *foot=[self label:@"MiniPen 0.8 · Работает после закрытия окна" frame:NSMakeRect(22,4,515,16) parent:v];
+    NSTextField *foot=[self label:@"MiniPen 0.9 · Работает после закрытия окна" frame:NSMakeRect(22,4,515,16) parent:v];
     foot.font=[NSFont systemFontOfSize:10]; foot.textColor=NSColor.secondaryLabelColor;
 
     diagnosticPopover=[[NSPopover alloc] init]; diagnosticPopover.behavior=NSPopoverBehaviorTransient; diagnosticPopover.animates=NO;
