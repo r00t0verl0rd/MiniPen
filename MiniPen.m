@@ -730,16 +730,16 @@ static const int64_t PenDeviceID=0x377056a;
     NSTextField *hint=[self label:@"0% — без фильтра · 100% — стабилизация. Со следующего штриха." frame:NSMakeRect(18,13,488,17) parent:pen];
     hint.font=[NSFont systemFontOfSize:11]; hint.textColor=NSColor.secondaryLabelColor;
 
-    NSView *buttons=[self card:NSMakeRect(18,300,524,108) title:@"Кнопки пера" symbol:@"computermouse" parent:v];
+    NSView *canvas=[self card:NSMakeRect(18,250,524,158) title:@"Проверка письма" symbol:@"scribble" parent:v];
+    [self button:@"Очистить" frame:NSMakeRect(414,119,95,30) action:@selector(clearTest:) parent:canvas];
+    testView=[[PenTestView alloc] initWithFrame:NSMakeRect(16,14,492,99)]; [canvas addSubview:testView];
+
+    NSView *buttons=[self card:NSMakeRect(18,130,524,108) title:@"Кнопки пера" symbol:@"computermouse" parent:v];
     [self label:@"Кнопка 1" frame:NSMakeRect(18,43,100,20) parent:buttons];
     [self label:@"Кнопка 2" frame:NSMakeRect(270,43,100,20) parent:buttons];
     buttonOneMenu=[self buttonMenu:NSMakeRect(15,9,242,30) parent:buttons];
     buttonTwoMenu=[self buttonMenu:NSMakeRect(267,9,242,30) parent:buttons];
     [buttonOneMenu setAccessibilityLabel:@"Кнопка пера 1"]; [buttonTwoMenu setAccessibilityLabel:@"Кнопка пера 2"];
-
-    NSView *canvas=[self card:NSMakeRect(18,130,524,158) title:@"Проверка письма" symbol:@"scribble" parent:v];
-    [self button:@"Очистить" frame:NSMakeRect(414,119,95,30) action:@selector(clearTest:) parent:canvas];
-    testView=[[PenTestView alloc] initWithFrame:NSMakeRect(16,14,492,99)]; [canvas addSubview:testView];
 
     NSView *display=[self card:NSMakeRect(18,24,524,94) title:@"Экран" symbol:@"display" parent:v];
     screens=[self popup:NSMakeRect(174,52,335,30) items:@[] action:@selector(changeScreen:) parent:display];
