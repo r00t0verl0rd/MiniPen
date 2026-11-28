@@ -6,15 +6,20 @@
 #include <math.h>
 
 typedef struct { unsigned x,y,pressure; bool near, down; unsigned buttons; } Pen;
-typedef enum { PenActionNone, PenActionRight, PenActionMiddle, PenActionUndo,
-               PenActionRedo, PenActionE, PenActionB, PenActionCount } PenAction;
-static inline unsigned pen_button_rising(unsigned previous,unsigned current) {
-    return current & ~previous & 3u;
+/* Keep persisted IDs for mouse actions; old keyboard IDs 3–6 are invalid. */
+typedef enum { PenActionNone=0, PenActionRight=1, PenActionMiddle=2, PenActionLeft=7 } PenAction;
+static inline PenAction pen_action_from_pref(long value) {
+    switch (value) {
+        case PenActionRight: return PenActionRight;
+        case PenActionMiddle: return PenActionMiddle;
+        case PenActionLeft: return PenActionLeft;
+        default: return PenActionNone;
+    }
 }
 /* One mouse drag at a time; keep an existing held action if both are pressed. */
 static inline PenAction pen_mouse_action(unsigned bits,PenAction a,PenAction b,PenAction held) {
-    bool first=(bits&1u) && (a==PenActionRight || a==PenActionMiddle);
-    bool second=(bits&2u) && (b==PenActionRight || b==PenActionMiddle);
+    bool first=(bits&1u) && a!=PenActionNone;
+    bool second=(bits&2u) && b!=PenActionNone;
     if ((first && a==held) || (second && b==held)) return held;
     return first?a:second?b:PenActionNone;
 }
