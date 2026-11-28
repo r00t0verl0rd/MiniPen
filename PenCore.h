@@ -124,4 +124,17 @@ static inline unsigned pen_segment_steps(PenPoint a, PenPoint b, PenPoint c,
     if (error>=64.0) return 8;
     return (unsigned)ceil(sqrt(error));
 }
+/* Fixed FIFO: no heap allocation, bounded pending motion. */
+enum { PEN_QUEUE_CAPACITY=6 };
+typedef struct { PenSample samples[PEN_QUEUE_CAPACITY]; unsigned head,count; } PenQueue;
+static inline bool pen_queue_push(PenQueue *q, PenSample p) {
+    if (q->count==PEN_QUEUE_CAPACITY) return false;
+    q->samples[(q->head+q->count)%PEN_QUEUE_CAPACITY]=p; ++q->count;
+    return true;
+}
+static inline bool pen_queue_pop(PenQueue *q, PenSample *p) {
+    if (!q->count) return false;
+    *p=q->samples[q->head]; q->head=(q->head+1)%PEN_QUEUE_CAPACITY; --q->count;
+    return true;
+}
 #endif

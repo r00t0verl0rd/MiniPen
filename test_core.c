@@ -81,5 +81,15 @@ int main(void) {
     pb=(PenPoint){50,0}; line.control.pressure=500;
     assert(pen_segment_steps(pa,pb,pc,line,false)==1);
     assert(pen_segment_steps(pa,pb,pc,line,true)==4);
+    PenQueue fifo={0}; PenSample popped;
+    assert(!pen_queue_pop(&fifo,&popped));
+    for (unsigned i=0;i<PEN_QUEUE_CAPACITY;i++)
+        assert(pen_queue_push(&fifo,(PenSample){i,0,100}));
+    assert(!pen_queue_push(&fifo,b));
+    assert(pen_queue_pop(&fifo,&popped) && popped.x==0);
+    assert(pen_queue_push(&fifo,(PenSample){6,0,100}));
+    for (unsigned i=1;i<=PEN_QUEUE_CAPACITY;i++)
+        assert(pen_queue_pop(&fifo,&popped) && popped.x==i);
+    assert(!pen_queue_pop(&fifo,&popped));
     puts("Core tests passed"); return 0;
 }
