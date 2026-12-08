@@ -1026,11 +1026,13 @@ static const int64_t PenDeviceID=0x377056a;
     // Main window: 4 pt grid, 16 pt outer margin, 12 pt gutters/insets.
     // The native controls keep their own platform-specific drawing insets.
     const CGFloat margin=16, gap=12, inset=12;
-    const CGFloat width=720, documentHeight=500;
+    const CGFloat width=720;
     const CGFloat leftWidth=372, rightWidth=width-2*margin-gap-leftWidth;
     const CGFloat rightX=margin+leftWidth+gap;
-    const CGFloat lowerY=32, lowerHeight=128, upperHeight=256;
+    const CGFloat lowerY=margin, lowerHeight=128, upperHeight=256;
     const CGFloat upperY=lowerY+lowerHeight+gap;
+    const CGFloat actionY=upperY+upperHeight+gap, actionHeight=24;
+    const CGFloat documentHeight=actionY+actionHeight+margin;
     CGFloat height=MIN(documentHeight,MAX(320.0,NSScreen.mainScreen.visibleFrame.size.height-50.0));
     window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,height) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
     window.title=@"MiniPen"; window.releasedWhenClosed=NO; window.delegate=self;
@@ -1039,22 +1041,28 @@ static const int64_t PenDeviceID=0x377056a;
     NSView *v=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,documentHeight)];
     scroll.documentView=v; window.contentView=scroll;
 
-    const CGFloat headerY=documentHeight-margin-40;
-    const CGFloat actionY=headerY+8; // all actions share the 24 pt row
-    NSImageView *appIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(margin,headerY,40,40)];
-    appIcon.image=NSApp.applicationIconImage; appIcon.imageScaling=NSImageScaleProportionallyDown; [v addSubview:appIcon];
-    NSTextField *heading=[self label:@"MiniPen" frame:NSMakeRect(64,headerY+20,384,20) parent:v];
-    heading.font=[NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
-    statusLabel=[self label:@"Ожидание планшета" frame:NSMakeRect(64,headerY,384,16) parent:v];
-    statusLabel.font=[NSFont systemFontOfSize:11]; statusLabel.lineBreakMode=NSLineBreakByTruncatingTail;
-    batteryIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(464,actionY+4,24,16)];
+    // One compact status row: fixed-width controls, equal 12 pt gaps.
+    // No duplicate application identity; the native title bar already names it.
+    const CGFloat moreWidth=32, switchWidth=40, batteryWidth=24, valueWidth=36;
+    const CGFloat moreX=width-margin-moreWidth;
+    const CGFloat switchX=moreX-gap-switchWidth;
+    const CGFloat valueX=switchX-gap-valueWidth;
+    const CGFloat batteryX=valueX-gap-batteryWidth;
+    const CGFloat labelY=actionY+(actionHeight-16)/2;
+    statusLabel=[self label:@"Ожидание Bluetooth-планшета" frame:NSMakeRect(margin,labelY,batteryX-gap-margin,16) parent:v];
+    statusLabel.font=[NSFont systemFontOfSize:12]; statusLabel.textColor=NSColor.secondaryLabelColor;
+    statusLabel.lineBreakMode=NSLineBreakByTruncatingTail;
+    batteryIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(batteryX,labelY,batteryWidth,16)];
     batteryIcon.imageScaling=NSImageScaleProportionallyDown; [v addSubview:batteryIcon];
     // Reserve room for 100% so battery updates never move the controls.
-    batteryLabel=[self label:@"—" frame:NSMakeRect(496,actionY+4,40,16) parent:v];
+    batteryLabel=[self label:@"—" frame:NSMakeRect(valueX,labelY,valueWidth,16) parent:v];
     batteryLabel.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-    batteryLabel.alignment=NSTextAlignmentLeft;
-    enableBox=[self toggle:@"Перо" frame:NSMakeRect(552,actionY,104,24) action:@selector(toggleEnabled:) parent:v];
-    moreButton=[self button:@"⋯" frame:NSMakeRect(width-margin-32,actionY,32,24) action:@selector(showMore:) parent:v];
+    batteryLabel.alignment=NSTextAlignmentCenter;
+    enableBox=[[NSSwitch alloc] initWithFrame:NSMakeRect(switchX,actionY,switchWidth,actionHeight)];
+    enableBox.controlSize=NSControlSizeSmall; enableBox.target=self; enableBox.action=@selector(toggleEnabled:);
+    enableBox.toolTip=@"Включить или приостановить перо";
+    [enableBox setAccessibilityLabel:@"Перо"]; [v addSubview:enableBox];
+    moreButton=[self button:@"⋯" frame:NSMakeRect(moreX,actionY,moreWidth,actionHeight) action:@selector(showMore:) parent:v];
     moreButton.toolTip=@"Дополнительные настройки"; [moreButton setAccessibilityLabel:@"Дополнительные настройки"];
     NSMenu *more=[[NSMenu alloc] initWithTitle:@"Дополнительно"]; more.autoenablesItems=NO;
     directItem=[self menuItem:@"Минимум задержки" action:@selector(changeDelivery:) symbol:@"bolt" menu:more];
@@ -1149,11 +1157,6 @@ static const int64_t PenDeviceID=0x377056a;
     [screens setAccessibilityLabel:@"Монитор"];
     aspectBox=[self toggle:@"Сохранять пропорции" frame:NSMakeRect(inset,40,rightInner,24) action:@selector(changeMapping:) parent:display];
     rotateBox=[self toggle:@"Поворот на 180°" frame:NSMakeRect(inset,12,rightInner,24) action:@selector(changeMapping:) parent:display];
-    NSTextField *foot=[self label:[NSString stringWithFormat:@"MiniPen %@",[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]] frame:NSMakeRect(margin,8,leftWidth,16) parent:v];
-    foot.font=[NSFont systemFontOfSize:10]; foot.textColor=NSColor.secondaryLabelColor;
-    NSTextField *backgroundHint=[self label:@"Работает после закрытия окна" frame:NSMakeRect(rightX,8,rightWidth,16) parent:v];
-    backgroundHint.font=[NSFont systemFontOfSize:10]; backgroundHint.textColor=NSColor.secondaryLabelColor;
-    backgroundHint.alignment=NSTextAlignmentRight;
 
     diagnosticPopover=[self popoverWidth:466 height:204]; diagnosticPopover.delegate=self;
     NSView *dv=diagnosticPopover.contentViewController.view;
