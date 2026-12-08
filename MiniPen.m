@@ -113,10 +113,9 @@ static CGDirectDisplayID screenID(NSScreen *s) {
 @implementation PenCardView
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
-    NSBezierPath *path=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5) xRadius:9 yRadius:9];
-    // Same quiet, appearance-aware group treatment as Vihvater's toolbar.
-    [[NSColor.labelColor colorWithAlphaComponent:.045] setFill]; [path fill];
-    [[NSColor.separatorColor colorWithAlphaComponent:.24] setStroke]; path.lineWidth=.5; [path stroke];
+    NSBezierPath *path=[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:8 yRadius:8];
+    // Use tonal grouping instead of outlining every section.
+    [[NSColor.labelColor colorWithAlphaComponent:.04] setFill]; [path fill];
 }
 - (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; self.needsDisplay=YES; }
 @end
@@ -162,13 +161,25 @@ static CGDirectDisplayID screenID(NSScreen *s) {
 - (void)mouseUp:(NSEvent *)e { (void)e; _drawing=NO; }
 - (void)drawRect:(NSRect)dirty {
     (void)dirty;
-    NSBezierPath *border=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5) xRadius:7 yRadius:7];
+    NSBezierPath *border=[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds,.5,.5) xRadius:8 yRadius:8];
     [NSColor.textBackgroundColor setFill]; [border fill];
-    [[NSColor.separatorColor colorWithAlphaComponent:.45] setStroke]; border.lineWidth=.75; [border stroke];
+    [[NSColor.separatorColor colorWithAlphaComponent:.28] setStroke]; border.lineWidth=.5; [border stroke];
     [NSGraphicsContext saveGraphicsState]; [border addClip];
+
+    // Paint only visible grid dots on partial stroke invalidations.
+    NSRect area=NSIntersectionRect(self.bounds,dirty);
+    [[NSColor.labelColor colorWithAlphaComponent:.10] setFill];
+    for (CGFloat y=ceil((NSMinY(area)-1)/12)*12; y<=NSMaxY(area)+1; y+=12)
+        for (CGFloat x=ceil((NSMinX(area)-1)/12)*12; x<=NSMaxX(area)+1; x+=12)
+            NSRectFill(NSMakeRect(x,y,1,1));
+
     if (!_points) {
         NSString *hint=@"Напишите слово или нарисуйте круг";
-        [hint drawAtPoint:NSMakePoint(10,10) withAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:11],NSForegroundColorAttributeName:NSColor.secondaryLabelColor}];
+        NSDictionary *attributes=@{NSFontAttributeName:[NSFont systemFontOfSize:11],
+            NSForegroundColorAttributeName:NSColor.secondaryLabelColor};
+        NSSize size=[hint sizeWithAttributes:attributes];
+        [hint drawAtPoint:NSMakePoint(floor((NSWidth(self.bounds)-size.width)/2),
+            floor((NSHeight(self.bounds)-size.height)/2)) withAttributes:attributes];
     } else { [NSColor.labelColor setStroke]; [_ink stroke]; }
     [NSGraphicsContext restoreGraphicsState];
 }
@@ -929,10 +940,11 @@ static const int64_t PenDeviceID=0x377056a;
     b.font=[NSFont systemFontOfSize:11 weight:NSFontWeightMedium]; b.frame=f; [v addSubview:b]; return b;
 }
 - (NSSwitch *)toggle:(NSString *)title frame:(NSRect)f action:(SEL)action parent:(NSView *)v {
-    NSSwitch *control=[[NSSwitch alloc] initWithFrame:NSMakeRect(f.origin.x,f.origin.y,42,22)];
+    // A 24 pt row with a fixed trailing switch column and an 8 pt gap.
+    [self label:title frame:NSMakeRect(NSMinX(f),NSMinY(f)+4,NSWidth(f)-48,16) parent:v];
+    NSSwitch *control=[[NSSwitch alloc] initWithFrame:NSMakeRect(NSMaxX(f)-40,NSMinY(f),40,24)];
     control.controlSize=NSControlSizeSmall; control.target=self; control.action=action;
     [control setAccessibilityLabel:title]; [v addSubview:control];
-    [self label:title frame:NSMakeRect(f.origin.x+45,f.origin.y+2,f.size.width-45,18) parent:v];
     return control;
 }
 - (void)clearTest:(id)sender { (void)sender; [testView clear]; diagnosticReceived=0; }
@@ -947,13 +959,13 @@ static const int64_t PenDeviceID=0x377056a;
 - (NSView *)card:(NSRect)rect title:(NSString *)title symbol:(NSString *)symbol parent:(NSView *)parent {
     PenCardView *card=[[PenCardView alloc] initWithFrame:rect];
     [parent addSubview:card];
-    NSImageView *image=[[NSImageView alloc] initWithFrame:NSMakeRect(12,rect.size.height-25,15,15)];
+    NSImageView *image=[[NSImageView alloc] initWithFrame:NSMakeRect(12,rect.size.height-28,16,16)];
     image.image=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
     image.contentTintColor=NSColor.secondaryLabelColor; image.imageScaling=NSImageScaleProportionallyDown;
     [card addSubview:image];
-    NSTextField *label=[self label:title frame:NSMakeRect(33,rect.size.height-27,300,20) parent:card];
+    NSTextField *label=[self label:title frame:NSMakeRect(36,rect.size.height-28,rect.size.width-48,16) parent:card];
     label.font=[NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-    NSRect titleFrame=label.frame; titleFrame.size.width=ceil(label.intrinsicContentSize.width)+2; label.frame=titleFrame;
+    NSRect titleFrame=label.frame; titleFrame.size.width=MIN(titleFrame.size.width,ceil(label.intrinsicContentSize.width/4)*4+4); label.frame=titleFrame;
     return card;
 }
 - (NSSlider *)slider:(NSRect)rect min:(double)min max:(double)max action:(SEL)action parent:(NSView *)parent {
@@ -1011,7 +1023,14 @@ static const int64_t PenDeviceID=0x377056a;
     return item;
 }
 - (void)makeWindow {
-    const CGFloat documentHeight=548, width=500;
+    // Main window: 4 pt grid, 16 pt outer margin, 12 pt gutters/insets.
+    // The native controls keep their own platform-specific drawing insets.
+    const CGFloat margin=16, gap=12, inset=12;
+    const CGFloat width=720, documentHeight=500;
+    const CGFloat leftWidth=372, rightWidth=width-2*margin-gap-leftWidth;
+    const CGFloat rightX=margin+leftWidth+gap;
+    const CGFloat lowerY=32, lowerHeight=128, upperHeight=256;
+    const CGFloat upperY=lowerY+lowerHeight+gap;
     CGFloat height=MIN(documentHeight,MAX(320.0,NSScreen.mainScreen.visibleFrame.size.height-50.0));
     window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,height) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
     window.title=@"MiniPen"; window.releasedWhenClosed=NO; window.delegate=self;
@@ -1020,19 +1039,22 @@ static const int64_t PenDeviceID=0x377056a;
     NSView *v=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,documentHeight)];
     scroll.documentView=v; window.contentView=scroll;
 
-    NSImageView *appIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(14,507,36,36)];
+    const CGFloat headerY=documentHeight-margin-40;
+    const CGFloat actionY=headerY+8; // all actions share the 24 pt row
+    NSImageView *appIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(margin,headerY,40,40)];
     appIcon.image=NSApp.applicationIconImage; appIcon.imageScaling=NSImageScaleProportionallyDown; [v addSubview:appIcon];
-    NSTextField *heading=[self label:@"MiniPen" frame:NSMakeRect(60,525,245,21) parent:v];
+    NSTextField *heading=[self label:@"MiniPen" frame:NSMakeRect(64,headerY+20,384,20) parent:v];
     heading.font=[NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
-    statusLabel=[self label:@"Ожидание планшета" frame:NSMakeRect(60,503,310,18) parent:v];
+    statusLabel=[self label:@"Ожидание планшета" frame:NSMakeRect(64,headerY,384,16) parent:v];
     statusLabel.font=[NSFont systemFontOfSize:11]; statusLabel.lineBreakMode=NSLineBreakByTruncatingTail;
-    batteryIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(384,503,25,17)];
+    batteryIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(464,actionY+4,24,16)];
     batteryIcon.imageScaling=NSImageScaleProportionallyDown; [v addSubview:batteryIcon];
-    batteryLabel=[self label:@"—" frame:NSMakeRect(414,503,72,18) parent:v];
+    // Reserve room for 100% so battery updates never move the controls.
+    batteryLabel=[self label:@"—" frame:NSMakeRect(496,actionY+4,40,16) parent:v];
     batteryLabel.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
     batteryLabel.alignment=NSTextAlignmentLeft;
-    enableBox=[self toggle:@"Перо" frame:NSMakeRect(365,525,86,22) action:@selector(toggleEnabled:) parent:v];
-    moreButton=[self button:@"⋯" frame:NSMakeRect(452,524,34,24) action:@selector(showMore:) parent:v];
+    enableBox=[self toggle:@"Перо" frame:NSMakeRect(552,actionY,104,24) action:@selector(toggleEnabled:) parent:v];
+    moreButton=[self button:@"⋯" frame:NSMakeRect(width-margin-32,actionY,32,24) action:@selector(showMore:) parent:v];
     moreButton.toolTip=@"Дополнительные настройки"; [moreButton setAccessibilityLabel:@"Дополнительные настройки"];
     NSMenu *more=[[NSMenu alloc] initWithTitle:@"Дополнительно"]; more.autoenablesItems=NO;
     directItem=[self menuItem:@"Минимум задержки" action:@selector(changeDelivery:) symbol:@"bolt" menu:more];
@@ -1046,38 +1068,44 @@ static const int64_t PenDeviceID=0x377056a;
     [self menuItem:@"О MiniPen" action:@selector(about:) symbol:@"info.circle" menu:more];
     moreButton.menu=more;
 
-    NSView *pen=[self card:NSMakeRect(12,300,476,194) title:@"Перо и письмо" symbol:@"pencil.tip" parent:v];
-    [self label:@"Сглаживание" frame:NSMakeRect(12,140,126,18) parent:pen];
-    smoothSlider=[self slider:NSMakeRect(144,138,270,22) min:0 max:100 action:@selector(changeSmoothing:) parent:pen];
+    NSView *pen=[self card:NSMakeRect(margin,upperY,leftWidth,upperHeight) title:@"Перо и письмо" symbol:@"pencil.tip" parent:v];
+    const CGFloat penInner=leftWidth-2*inset;
+    [self label:@"Сглаживание" frame:NSMakeRect(inset,200,224,16) parent:pen];
+    smoothSlider=[self slider:NSMakeRect(inset,176,penInner,20) min:0 max:100 action:@selector(changeSmoothing:) parent:pen];
+    [smoothSlider setAccessibilityLabel:@"Сглаживание"];
     smoothSlider.toolTip=@"0% — исходные координаты. 100% — усиленная стабилизация и более точное построение кривых. На максимуме возможны задержка и округление мелких деталей.";
-    smoothValue=[self label:@"55%" frame:NSMakeRect(420,140,44,18) parent:pen]; smoothValue.alignment=NSTextAlignmentRight;
+    smoothValue=[self label:@"55%" frame:NSMakeRect(leftWidth-inset-48,200,48,16) parent:pen];
+    smoothValue.alignment=NSTextAlignmentRight; smoothValue.textColor=NSColor.secondaryLabelColor;
+    smoothValue.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     profileControl=[NSSegmentedControl segmentedControlWithLabels:@[@"Точно · 0%",@"Письмо · 55%",@"Плавно · 100%"] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(preset:)];
     profileControl.controlSize=NSControlSizeSmall; profileControl.segmentStyle=NSSegmentStyleRounded;
     profileControl.font=[NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
-    profileControl.frame=NSMakeRect(144,110,320,24); [pen addSubview:profileControl];
-    [self label:@"Профиль" frame:NSMakeRect(12,113,126,18) parent:pen];
-    nativeBox=[self toggle:@"Сила нажатия" frame:NSMakeRect(12,84,170,22) action:@selector(changePressure:) parent:pen];
-    curveMenu=[self popup:NSMakeRect(185,83,164,24) items:@[@"Линейная",@"Мягкая",@"Жёсткая",@"Настраиваемая"] action:@selector(changePressure:) parent:pen];
+    profileControl.frame=NSMakeRect(inset,148,penInner,24); [pen addSubview:profileControl];
+    [profileControl setAccessibilityLabel:@"Профиль сглаживания"];
+    nativeBox=[self toggle:@"Сила нажатия" frame:NSMakeRect(inset,120,penInner,24) action:@selector(changePressure:) parent:pen];
+    curveMenu=[self popup:NSMakeRect(inset,92,penInner-112,24) items:@[@"Линейная",@"Мягкая",@"Жёсткая",@"Настраиваемая"] action:@selector(changePressure:) parent:pen];
     [curveMenu setAccessibilityLabel:@"Кривая давления"];
-    curveButton=[self button:@"Настроить…" frame:NSMakeRect(353,83,111,24) action:@selector(editCurve:) parent:pen];
+    curveButton=[self button:@"Настроить…" frame:NSMakeRect(leftWidth-inset-104,92,104,24) action:@selector(editCurve:) parent:pen];
     curveButton.toolTip=@"Калибровка реакции на лёгкое, среднее и сильное давление.";
-    [self label:@"Порог касания" frame:NSMakeRect(12,58,126,18) parent:pen];
-    tipSlider=[self slider:NSMakeRect(144,56,240,22) min:0 max:1 action:@selector(changeTip:) parent:pen];
+    [self label:@"Порог касания" frame:NSMakeRect(inset,68,104,16) parent:pen];
+    tipSlider=[self slider:NSMakeRect(124,64,156,24) min:0 max:1 action:@selector(changeTip:) parent:pen];
     tipSlider.toolTip=@"Нелинейная шкала 1–1024: больше места для лёгкого касания."; [tipSlider setAccessibilityLabel:@"Порог касания"];
-    tipValue=[self label:@"1" frame:NSMakeRect(390,58,43,18) parent:pen]; tipValue.alignment=NSTextAlignmentRight;
-    tipStepper=[[NSStepper alloc] initWithFrame:NSMakeRect(441,55,23,24)];
+    tipValue=[self label:@"1" frame:NSMakeRect(288,68,44,16) parent:pen]; tipValue.alignment=NSTextAlignmentRight;
+    tipValue.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    tipStepper=[[NSStepper alloc] initWithFrame:NSMakeRect(leftWidth-inset-20,64,20,24)];
     tipStepper.controlSize=NSControlSizeSmall; tipStepper.minValue=1; tipStepper.maxValue=PEN_TIP_MAX; tipStepper.increment=1;
     tipStepper.valueWraps=NO; tipStepper.target=self; tipStepper.action=@selector(changeTip:);
     tipStepper.toolTip=@"Изменить порог на один уровень"; [tipStepper setAccessibilityLabel:@"Точная настройка порога"]; [pen addSubview:tipStepper];
-    tipHint=[self label:@"" frame:NSMakeRect(12,38,452,16) parent:pen];
+    tipHint=[self label:@"" frame:NSMakeRect(inset,44,penInner,16) parent:pen];
     tipHint.font=[NSFont systemFontOfSize:11]; tipHint.textColor=NSColor.secondaryLabelColor;
 
-    [self label:@"Давление по кривой" frame:NSMakeRect(12,19,152,17) parent:pen];
-    livePressureLabel=[self label:@"Нет касания · 0 / 4095" frame:NSMakeRect(170,19,294,17) parent:pen];
+    NSTextField *pressureTitle=[self label:@"Давление по кривой" frame:NSMakeRect(inset,24,132,16) parent:pen];
+    pressureTitle.font=[NSFont systemFontOfSize:11]; pressureTitle.textColor=NSColor.secondaryLabelColor;
+    livePressureLabel=[self label:@"Нет касания · 0 / 4095" frame:NSMakeRect(152,24,208,16) parent:pen];
     livePressureLabel.alignment=NSTextAlignmentRight;
     livePressureLabel.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     livePressureLabel.textColor=NSColor.secondaryLabelColor;
-    livePressureBar=[self meter:NSMakeRect(12,8,452,7) label:@"Давление после выбранной кривой"
+    livePressureBar=[self meter:NSMakeRect(inset,12,penInner,4) label:@"Давление после выбранной кривой"
         tooltip:@"Предпросмотр кривой; при отключённой передаче давления это значение не отправляется редактору. Исходные данные — в диагностике." parent:pen];
 
     curvePopover=[self popoverWidth:398 height:322];
@@ -1103,24 +1131,29 @@ static const int64_t PenDeviceID=0x377056a;
     [self button:@"Линейная" frame:NSMakeRect(12,8,100,24) action:@selector(resetCurveEditor:) parent:cv];
     [self button:@"Применить" frame:NSMakeRect(278,8,108,24) action:@selector(applyCurve:) parent:cv];
 
-    NSView *canvas=[self card:NSMakeRect(12,174,476,118) title:@"Проверка письма" symbol:@"scribble" parent:v];
-    [self button:@"Очистить" frame:NSMakeRect(384,89,80,24) action:@selector(clearTest:) parent:canvas];
-    testView=[[PenTestView alloc] initWithFrame:NSMakeRect(12,10,452,74)]; [canvas addSubview:testView];
+    const CGFloat rightInner=rightWidth-2*inset;
+    NSView *canvas=[self card:NSMakeRect(rightX,upperY,rightWidth,upperHeight) title:@"Проверка письма" symbol:@"scribble" parent:v];
+    [self button:@"Очистить" frame:NSMakeRect(rightWidth-inset-80,upperHeight-32,80,24) action:@selector(clearTest:) parent:canvas];
+    testView=[[PenTestView alloc] initWithFrame:NSMakeRect(inset,inset,rightInner,upperHeight-40-inset)];
+    [testView setAccessibilityLabel:@"Полотно проверки письма"]; [canvas addSubview:testView];
 
-    NSView *buttons=[self card:NSMakeRect(12,104,476,62) title:@"Кнопки пера" symbol:@"computermouse" parent:v];
-    [self label:@"Кнопка 1" frame:NSMakeRect(12,12,56,18) parent:buttons];
-    [self label:@"Кнопка 2" frame:NSMakeRect(242,12,56,18) parent:buttons];
-    buttonOneMenu=[self buttonMenu:NSMakeRect(70,9,160,24) parent:buttons];
-    buttonTwoMenu=[self buttonMenu:NSMakeRect(300,9,164,24) parent:buttons];
+    NSView *buttons=[self card:NSMakeRect(margin,lowerY,leftWidth,lowerHeight) title:@"Кнопки пера" symbol:@"computermouse" parent:v];
+    [self label:@"Кнопка 1" frame:NSMakeRect(inset,72,88,16) parent:buttons];
+    [self label:@"Кнопка 2" frame:NSMakeRect(inset,44,88,16) parent:buttons];
+    buttonOneMenu=[self buttonMenu:NSMakeRect(108,68,leftWidth-inset-108,24) parent:buttons];
+    buttonTwoMenu=[self buttonMenu:NSMakeRect(108,40,leftWidth-inset-108,24) parent:buttons];
     [buttonOneMenu setAccessibilityLabel:@"Кнопка пера 1"]; [buttonTwoMenu setAccessibilityLabel:@"Кнопка пера 2"];
 
-    NSView *display=[self card:NSMakeRect(12,26,476,70) title:@"Экран" symbol:@"display" parent:v];
-    screens=[self popup:NSMakeRect(130,39,334,24) items:@[] action:@selector(changeScreen:) parent:display];
+    NSView *display=[self card:NSMakeRect(rightX,lowerY,rightWidth,lowerHeight) title:@"Экран" symbol:@"display" parent:v];
+    screens=[self popup:NSMakeRect(inset,68,rightInner,24) items:@[] action:@selector(changeScreen:) parent:display];
     [screens setAccessibilityLabel:@"Монитор"];
-    aspectBox=[self toggle:@"Сохранять пропорции" frame:NSMakeRect(12,9,224,22) action:@selector(changeMapping:) parent:display];
-    rotateBox=[self toggle:@"Поворот на 180°" frame:NSMakeRect(242,9,222,22) action:@selector(changeMapping:) parent:display];
-    NSTextField *foot=[self label:[NSString stringWithFormat:@"MiniPen %@ · Работает после закрытия окна",[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]] frame:NSMakeRect(14,5,472,15) parent:v];
+    aspectBox=[self toggle:@"Сохранять пропорции" frame:NSMakeRect(inset,40,rightInner,24) action:@selector(changeMapping:) parent:display];
+    rotateBox=[self toggle:@"Поворот на 180°" frame:NSMakeRect(inset,12,rightInner,24) action:@selector(changeMapping:) parent:display];
+    NSTextField *foot=[self label:[NSString stringWithFormat:@"MiniPen %@",[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]] frame:NSMakeRect(margin,8,leftWidth,16) parent:v];
     foot.font=[NSFont systemFontOfSize:10]; foot.textColor=NSColor.secondaryLabelColor;
+    NSTextField *backgroundHint=[self label:@"Работает после закрытия окна" frame:NSMakeRect(rightX,8,rightWidth,16) parent:v];
+    backgroundHint.font=[NSFont systemFontOfSize:10]; backgroundHint.textColor=NSColor.secondaryLabelColor;
+    backgroundHint.alignment=NSTextAlignmentRight;
 
     diagnosticPopover=[self popoverWidth:466 height:204]; diagnosticPopover.delegate=self;
     NSView *dv=diagnosticPopover.contentViewController.view;
