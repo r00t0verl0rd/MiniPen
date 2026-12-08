@@ -238,7 +238,12 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     NSImageView *batteryIcon;
     NSTextField *batteryLabel;
     PenBattery battery;
-    BOOL batteryKnown;
+    BOOL batteryKnown, batteryFromSystem;
+    IOHIDDeviceRef batteryDevice;
+    NSTextField *batteryDiag[2], *batterySourceLabel;
+    struct { CFIndex length; int first, b44, b45; BOOL valid; } batteryReports[2];
+    uint32_t lastHIDReportID;
+    CFIndex lastHIDReportLength;
     NSTimer *permissionTimer, *watchdogTimer, *uiTimer;
     NSString *shownState;
 }
@@ -255,13 +260,13 @@ static CGDirectDisplayID screenID(NSScreen *s) {
 - (void)syncTip;
 - (void)updateTipLabels;
 - (CGPoint)pointForSample:(PenSample)sample;
-- (void)deviceAttached;
+- (void)deviceAttached:(IOHIDDeviceRef)device;
 - (void)deviceRemoved;
 @end
 
 static void matchCallback(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef dev) {
-    (void)sender; (void)dev;
-    if (result==kIOReturnSuccess) [(__bridge MiniPen *)ctx deviceAttached];
+    (void)sender;
+    if (result==kIOReturnSuccess) [(__bridge MiniPen *)ctx deviceAttached:dev];
 }
 static void removeCallback(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef dev) {
     (void)result; (void)sender; (void)dev; [(__bridge MiniPen *)ctx deviceRemoved];
@@ -432,7 +437,7 @@ static const int64_t PenDeviceID=0x377056a;
     NSColor *color=NSColor.secondaryLabelColor;
     if (batteryKnown) {
         value=[NSString stringWithFormat:@"%u%%",(unsigned)battery.percent];
-        description=[NSString stringWithFormat:@"Заряд планшета: %@%@",value,battery.charging?@" · зарядка":@""];
+        description=[NSString stringWithFormat:@"Заряд планшета: %@%@",value,batteryFromSystem?@" · macOS (статус зарядки неизвестен)":battery.charging?@" · зарядка":@""];
         if (battery.charging) { symbol=@"battery.100.bolt"; color=NSColor.systemGreenColor; }
         else {
             symbol=battery.percent>=88?@"battery.100":battery.percent>=63?@"battery.75":battery.percent>=38?@"battery.50":battery.percent>=13?@"battery.25":@"battery.0";
@@ -448,16 +453,48 @@ static const int64_t PenDeviceID=0x377056a;
     batteryItem.title=description;
 }
 - (void)resetBattery {
+    if (batteryDevice) { CFRelease(batteryDevice); batteryDevice=NULL; }
+    for (unsigned i=0;i<2;i++) batteryReports[i].length=0;
+    lastHIDReportLength=0;
     if (!batteryKnown) return;
-    batteryKnown=NO; [self refreshBattery];
+    batteryKnown=NO; batteryFromSystem=NO; [self refreshBattery];
 }
-- (void)deviceAttached { attached=YES; hidError=nil; [self refreshStatus]; }
+- (void)readSystemBattery {
+    if (!batteryDevice || (batteryKnown && !batteryFromSystem)) return;
+    // Optional real OS-provided percentage from this exact matched Wacom.
+    // No Bluetooth requests and no use of the Mac's internal battery.
+    CFTypeRef value=IOHIDDeviceGetProperty(batteryDevice,CFSTR("BatteryPercent"));
+    int percent=-1;
+    if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
+        !CFNumberGetValue((CFNumberRef)value,kCFNumberIntType,&percent) || percent<0 || percent>100) {
+        if (batteryKnown && batteryFromSystem) {
+            batteryKnown=NO; batteryFromSystem=NO; [self refreshBattery];
+        }
+        return;
+    }
+    if (!batteryKnown || battery.percent!=(unsigned)percent) {
+        battery=(PenBattery){(uint8_t)percent,false}; batteryKnown=YES; batteryFromSystem=YES;
+        [self refreshBattery];
+    }
+}
+- (void)deviceAttached:(IOHIDDeviceRef)device {
+    if (!batteryDevice && device) { batteryDevice=device; CFRetain(batteryDevice); }
+    attached=YES; hidError=nil; [self readSystemBattery]; [self refreshStatus];
+}
 - (void)deviceRemoved { attached=NO; pressure=0; [self resetBattery]; [self releasePen]; [self refreshStatus]; }
 - (void)receive:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len {
     PenBattery reading;
-    if (len>0 && decode_pen_battery(rid,bytes,(size_t)len,&reading) &&
-        (!batteryKnown || battery.percent!=reading.percent || battery.charging!=reading.charging)) {
-        battery=reading; batteryKnown=YES; [self refreshBattery];
+    BOOL valid=len>0 && decode_pen_battery(rid,bytes,(size_t)len,&reading);
+    lastHIDReportID=rid; lastHIDReportLength=len;
+    if (bytes && len>0 && (rid==0x80 || rid==0x81)) {
+        unsigned i=rid-0x80;
+        batteryReports[i].length=len; batteryReports[i].first=bytes[0];
+        batteryReports[i].b44=len>44?bytes[44]:-1;
+        batteryReports[i].b45=len>45?bytes[45]:-1;
+        batteryReports[i].valid=valid;
+    }
+    if (valid && (!batteryKnown || batteryFromSystem || battery.percent!=reading.percent || battery.charging!=reading.charging)) {
+        battery=reading; batteryKnown=YES; batteryFromSystem=NO; [self refreshBattery];
     }
     Pen samples[PEN_REPORT_SAMPLES];
     size_t count=decode_pen_report(rid,bytes,(size_t)len,samples);
@@ -648,6 +685,7 @@ static const int64_t PenDeviceID=0x377056a;
     if (oldListen!=permissionListen || oldPost!=permissionPost) [self refreshPermissionLabel];
     // Also expire the raw reading when paused or permission is missing.
     if (pressure && !lastPacket && monotonicSeconds()-reportTime>.6) pressure=0;
+    [self readSystemBattery];
     [self refreshStatus];
     if (!uiTimer && window.isVisible) [self updateDiagnostics];
 }
@@ -659,6 +697,21 @@ static const int64_t PenDeviceID=0x377056a;
     diagnosticSent=sentCount; diagnosticOverflow=overflowCount; diagnosticReceived=received;
 }
 - (void)updateDiagnostics {
+    if (diagnosticPopover.shown) {
+        for (unsigned i=0;i<2;i++) {
+            NSString *line;
+            if (!batteryReports[i].length) line=[NSString stringWithFormat:@"0x%02X: нет отчётов",0x80+i];
+            else {
+                NSString *a=batteryReports[i].b44<0?@"—":[NSString stringWithFormat:@"%02X",(unsigned)batteryReports[i].b44];
+                NSString *b=batteryReports[i].b45<0?@"—":[NSString stringWithFormat:@"%02X",(unsigned)batteryReports[i].b45];
+                line=[NSString stringWithFormat:@"0x%02X: %ld байт · [0]=%02X [44]=%@ [45]=%@ · %@",0x80+i,(long)batteryReports[i].length,(unsigned)batteryReports[i].first,a,b,batteryReports[i].valid?@"OK":@"нет заряда"];
+            }
+            if (![batteryDiag[i].stringValue isEqualToString:line]) batteryDiag[i].stringValue=line;
+        }
+        NSString *source=batteryKnown?(batteryFromSystem?@"macOS":@"HID"):@"нет данных";
+        NSString *line=lastHIDReportLength?[NSString stringWithFormat:@"Батарея: %@ · последний HID 0x%02X, %ld байт",source,lastHIDReportID,(long)lastHIDReportLength]:[NSString stringWithFormat:@"Батарея: %@ · HID ещё не получен",source];
+        if (![batterySourceLabel.stringValue isEqualToString:line]) batterySourceLabel.stringValue=line;
+    }
     double now=monotonicSeconds();
     double elapsed=now-diagnosticTime;
     if (elapsed>=1.0) {
@@ -1069,16 +1122,19 @@ static const int64_t PenDeviceID=0x377056a;
     NSTextField *foot=[self label:[NSString stringWithFormat:@"MiniPen %@ · Работает после закрытия окна",[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"]] frame:NSMakeRect(14,5,472,15) parent:v];
     foot.font=[NSFont systemFontOfSize:10]; foot.textColor=NSColor.secondaryLabelColor;
 
-    diagnosticPopover=[self popoverWidth:466 height:144]; diagnosticPopover.delegate=self;
+    diagnosticPopover=[self popoverWidth:466 height:204]; diagnosticPopover.delegate=self;
     NSView *dv=diagnosticPopover.contentViewController.view;
-    NSTextField *dt=[self label:@"Диагностика" frame:NSMakeRect(12,118,442,20) parent:dv]; dt.font=[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
-    diagnosticLabel=[self label:@"HID: —" frame:NSMakeRect(12,97,442,17) parent:dv];
-    deliveryLabel=[self label:@"События: —" frame:NSMakeRect(12,78,442,17) parent:dv];
-    buttonStatus=[self label:@"Кнопки: 1 ○    2 ○" frame:NSMakeRect(12,59,442,17) parent:dv];
-    pressureBar=[self meter:NSMakeRect(12,38,344,8) label:@"Исходное давление HID" tooltip:@"Исходное давление HID, до калибровки" parent:dv];
-    pressureLabel=[self label:@"0 / 4095" frame:NSMakeRect(362,33,92,18) parent:dv]; pressureLabel.alignment=NSTextAlignmentRight;
-    permissionLabel=[self label:@"" frame:NSMakeRect(12,9,442,18) parent:dv];
-    for (NSTextField *l in @[diagnosticLabel,deliveryLabel,buttonStatus,pressureLabel,permissionLabel]) { l.font=[NSFont systemFontOfSize:11]; l.textColor=NSColor.secondaryLabelColor; }
+    NSTextField *dt=[self label:@"Диагностика" frame:NSMakeRect(12,178,442,20) parent:dv]; dt.font=[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    diagnosticLabel=[self label:@"HID: —" frame:NSMakeRect(12,157,442,17) parent:dv];
+    deliveryLabel=[self label:@"События: —" frame:NSMakeRect(12,138,442,17) parent:dv];
+    buttonStatus=[self label:@"Кнопки: 1 ○    2 ○" frame:NSMakeRect(12,119,442,17) parent:dv];
+    pressureBar=[self meter:NSMakeRect(12,98,344,8) label:@"Исходное давление HID" tooltip:@"Исходное давление HID, до калибровки" parent:dv];
+    pressureLabel=[self label:@"0 / 4095" frame:NSMakeRect(362,93,92,18) parent:dv]; pressureLabel.alignment=NSTextAlignmentRight;
+    permissionLabel=[self label:@"" frame:NSMakeRect(12,69,442,18) parent:dv];
+    batterySourceLabel=[self label:@"Батарея: нет данных" frame:NSMakeRect(12,48,442,17) parent:dv];
+    batteryDiag[0]=[self label:@"0x80: нет отчётов" frame:NSMakeRect(12,29,442,17) parent:dv];
+    batteryDiag[1]=[self label:@"0x81: нет отчётов" frame:NSMakeRect(12,10,442,17) parent:dv];
+    for (NSTextField *l in @[diagnosticLabel,deliveryLabel,buttonStatus,pressureLabel,permissionLabel,batterySourceLabel,batteryDiag[0],batteryDiag[1]]) { l.font=[NSFont systemFontOfSize:11]; l.textColor=NSColor.secondaryLabelColor; }
 
     [scroll.contentView scrollToPoint:NSMakePoint(0,MAX(0.0,documentHeight-scroll.contentView.bounds.size.height))];
     [scroll reflectScrolledClipView:scroll.contentView]; [window center];

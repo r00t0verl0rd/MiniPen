@@ -59,14 +59,16 @@ static inline size_t decode_pen_report(unsigned id, const uint8_t *b, size_t n,
 }
 /* Intuos S BT: byte 45 of the wire report (byte 44 without report ID).
  * Linux wacom_intuos_gen3_bt_battery: low seven bits are the percentage,
- * bit seven indicates charging. Only accept complete known report layouts. */
+ * bit seven indicates charging. IOKit can append padding; the battery
+ * byte is at a fixed offset, not the end of the callback buffer. */
 typedef struct { uint8_t percent; bool charging; } PenBattery;
 static inline bool decode_pen_battery(unsigned id, const uint8_t *b, size_t n, PenBattery *out) {
-    if ((id!=0x80 && id!=0x81) || !b || !out) return false;
+    if ((id!=0x80 && id!=0x81) || !b || !out || n<45) return false;
     size_t index;
-    if (n==45 || n==360) index=44;
-    else if ((n==46 || n==361) && b[0]==id) index=45;
-    else return false;
+    if (n==45 || n==360) index=44; // established stripped-ID conventions
+    else if (b[0]==id) index=45; // complete wire report, possibly padded
+    else if (n>46 && b[0]!=0x80 && b[0]!=0x81) index=44;
+    else return false; // ambiguous or mismatched report header
     unsigned raw=b[index], percent=raw&0x7f;
     if (percent>100) return false;
     *out=(PenBattery){(uint8_t)percent,(raw&0x80)!=0};

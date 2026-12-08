@@ -45,6 +45,13 @@ int main(void) {
     uint8_t paddedPower[361]={0x81}; paddedPower[45]=power[45];
     assert(decode_pen_battery(0x81,paddedPower,361,&battery) && battery.percent==65 && battery.charging);
     assert(decode_pen_battery(0x81,paddedPower+1,360,&battery) && battery.percent==65 && battery.charging);
+    uint8_t extra[64]={0x81}; extra[45]=42; extra[63]=99;
+    assert(decode_pen_battery(0x81,extra,64,&battery) && battery.percent==42 && !battery.charging);
+    extra[1]=0xe1;
+    assert(decode_pen_battery(0x81,extra+1,63,&battery) && battery.percent==42);
+    assert(decode_pen_battery(0x81,extra,47,&battery) && battery.percent==42);
+    extra[45]=0xff;
+    assert(!decode_pen_battery(0x81,extra,64,&battery));
     power[0]=0x80; power[45]=0;
     assert(decode_pen_battery(0x80,power,46,&battery) && battery.percent==0 && !battery.charging);
     power[45]=0x80|100;
