@@ -35,6 +35,30 @@ int main(void) {
     uint8_t padded[360]={0};
     for (unsigned i=0;i<45;i++) padded[i]=report[i+1];
     assert(decode_pen_report(0x81,padded,sizeof padded,batch)==4);
+    // Battery is independent of valid pen frames, with or without a report ID.
+    PenBattery battery;
+    uint8_t power[46]={0x81}; power[45]=78;
+    assert(decode_pen_battery(0x81,power,sizeof power,&battery) && battery.percent==78 && !battery.charging);
+    assert(decode_pen_battery(0x81,power+1,45,&battery) && battery.percent==78 && !battery.charging);
+    power[45]=0x80|65;
+    assert(decode_pen_battery(0x81,power,46,&battery) && battery.percent==65 && battery.charging);
+    uint8_t paddedPower[361]={0x81}; paddedPower[45]=power[45];
+    assert(decode_pen_battery(0x81,paddedPower,361,&battery) && battery.percent==65 && battery.charging);
+    assert(decode_pen_battery(0x81,paddedPower+1,360,&battery) && battery.percent==65 && battery.charging);
+    power[0]=0x80; power[45]=0;
+    assert(decode_pen_battery(0x80,power,46,&battery) && battery.percent==0 && !battery.charging);
+    power[45]=0x80|100;
+    assert(decode_pen_battery(0x80,power,46,&battery) && battery.percent==100 && battery.charging);
+    assert(!decode_pen_battery(0x81,power,46,&battery)); // mismatched ID
+    assert(!decode_pen_battery(0x82,power,46,&battery));
+    assert(!decode_pen_battery(0x80,power,44,&battery));
+    assert(!decode_pen_battery(0x80,power,0,&battery));
+    assert(!decode_pen_battery(0x80,NULL,46,&battery));
+    assert(!decode_pen_battery(0x80,power,46,NULL));
+    power[45]=101;
+    assert(!decode_pen_battery(0x80,power,46,&battery) && battery.percent==100 && battery.charging);
+    power[45]=0xff;
+    assert(!decode_pen_battery(0x80,power,46,&battery));
     report[9]=0; // invalid middle frame: skip it, not the rest
     assert(decode_pen_report(0x81,report,46,batch)==3 && batch[1].x==12);
     report[25]=0x80; // valid proximity-out frame at end

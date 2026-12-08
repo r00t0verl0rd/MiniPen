@@ -233,7 +233,11 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     NSTextField *tipValue, *statusLabel, *permissionLabel, *pressureLabel;
     PenPressureMeter *pressureBar;
     NSStatusItem *statusItem;
-    NSMenuItem *pauseItem;
+    NSMenuItem *pauseItem, *batteryItem;
+    NSImageView *batteryIcon;
+    NSTextField *batteryLabel;
+    PenBattery battery;
+    BOOL batteryKnown;
     NSTimer *permissionTimer, *watchdogTimer, *uiTimer;
     NSString *shownState;
 }
@@ -420,9 +424,40 @@ static const int64_t PenDeviceID=0x377056a;
     [self proximity:NO point:lastPoint];
     postedPointValid=NO;
 }
+- (void)refreshBattery {
+    NSString *value=@"—";
+    NSString *description=@"Заряд планшета: нет данных";
+    NSString *symbol=@"battery.0";
+    NSColor *color=NSColor.secondaryLabelColor;
+    if (batteryKnown) {
+        value=[NSString stringWithFormat:@"%u%%",(unsigned)battery.percent];
+        description=[NSString stringWithFormat:@"Заряд планшета: %@%@",value,battery.charging?@" · зарядка":@""];
+        if (battery.charging) { symbol=@"battery.100.bolt"; color=NSColor.systemGreenColor; }
+        else {
+            symbol=battery.percent>=88?@"battery.100":battery.percent>=63?@"battery.75":battery.percent>=38?@"battery.50":battery.percent>=13?@"battery.25":@"battery.0";
+            color=battery.percent<10?NSColor.systemRedColor:battery.percent<20?NSColor.systemOrangeColor:NSColor.labelColor;
+        }
+    }
+    NSImage *image=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:description];
+    if (!image) image=[NSImage imageWithSystemSymbolName:@"battery.100" accessibilityDescription:description];
+    batteryIcon.image=image; batteryIcon.contentTintColor=color;
+    batteryIcon.toolTip=description;
+    batteryLabel.stringValue=value; batteryLabel.textColor=color; batteryLabel.toolTip=description;
+    [batteryLabel setAccessibilityLabel:description];
+    batteryItem.title=description;
+}
+- (void)resetBattery {
+    if (!batteryKnown) return;
+    batteryKnown=NO; [self refreshBattery];
+}
 - (void)deviceAttached { attached=YES; hidError=nil; [self refreshStatus]; }
-- (void)deviceRemoved { attached=NO; pressure=0; [self releasePen]; [self refreshStatus]; }
+- (void)deviceRemoved { attached=NO; pressure=0; [self resetBattery]; [self releasePen]; [self refreshStatus]; }
 - (void)receive:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len {
+    PenBattery reading;
+    if (len>0 && decode_pen_battery(rid,bytes,(size_t)len,&reading) &&
+        (!batteryKnown || battery.percent!=reading.percent || battery.charging!=reading.charging)) {
+        battery=reading; batteryKnown=YES; [self refreshBattery];
+    }
     Pen samples[PEN_REPORT_SAMPLES];
     size_t count=decode_pen_report(rid,bytes,(size_t)len,samples);
     if (!count) return;
@@ -503,7 +538,7 @@ static const int64_t PenDeviceID=0x377056a;
     hoverValid=!down; if (hoverValid) hoverSample=sample;
 }
 - (void)stopHID {
-    [self releasePen]; attached=NO; pressure=0;
+    [self releasePen]; attached=NO; pressure=0; [self resetBattery];
     if (manager) {
         IOHIDManagerUnscheduleFromRunLoop(manager,CFRunLoopGetMain(),kCFRunLoopCommonModes);
         IOHIDManagerClose(manager,kIOHIDOptionsTypeNone); CFRelease(manager); manager=NULL;
@@ -933,6 +968,11 @@ static const int64_t PenDeviceID=0x377056a;
     heading.font=[NSFont systemFontOfSize:25 weight:NSFontWeightBold];
     statusLabel=[self label:@"Ожидание планшета" frame:NSMakeRect(82,712,350,20) parent:v];
     statusLabel.font=[NSFont systemFontOfSize:12];
+    batteryIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(434,713,31,18)];
+    batteryIcon.imageScaling=NSImageScaleProportionallyDown; [v addSubview:batteryIcon];
+    batteryLabel=[self label:@"—" frame:NSMakeRect(469,712,73,20) parent:v];
+    batteryLabel.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
+    batteryLabel.alignment=NSTextAlignmentLeft;
     enableBox=[self toggle:@"Перо" frame:NSMakeRect(397,740,105,24) action:@selector(toggleEnabled:) parent:v];
     moreButton=[self button:@"⋯" frame:NSMakeRect(503,736,39,30) action:@selector(showMore:) parent:v];
     moreButton.toolTip=@"Дополнительные настройки"; [moreButton setAccessibilityLabel:@"Дополнительные настройки"];
@@ -1065,12 +1105,16 @@ static const int64_t PenDeviceID=0x377056a;
     NSImage *img=[NSImage imageWithSystemSymbolName:@"pencil.tip" accessibilityDescription:@"MiniPen"];
     if (img) { img.template=YES; statusItem.button.image=img; } else statusItem.button.title=@"Pen";
     NSMenu *menu=[[NSMenu alloc] init];
+    batteryItem=[[NSMenuItem alloc] initWithTitle:@"Заряд планшета: нет данных" action:NULL keyEquivalent:@""];
+    batteryItem.enabled=NO; [menu addItem:batteryItem];
+    [menu addItem:NSMenuItem.separatorItem];
     [self menuItem:@"Настройки MiniPen…" action:@selector(showSettings:) symbol:nil menu:menu];
     pauseItem=[self menuItem:@"Приостановить перо" action:@selector(toggleEnabled:) symbol:nil menu:menu];
     [self menuItem:@"Переподключить" action:@selector(reconnect:) symbol:nil menu:menu];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *quit=[menu addItemWithTitle:@"Выйти из MiniPen" action:@selector(terminate:) keyEquivalent:@"q"]; quit.target=NSApp;
     statusItem.menu=menu;
+    [self refreshBattery];
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     (void)n; [self loadPrefs];
