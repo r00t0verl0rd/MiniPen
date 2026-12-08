@@ -23,7 +23,7 @@ static inline void setMouseDelta(CGEventRef e, CGPoint point, CGPoint previous) 
 static NSString *const MainScreenKey = @"main";
 static NSString *const PressureKeys[]={@"PressureLow",@"PressureMid",@"PressureHigh"};
 static NSDictionary *defaultPrefs(void) {
-    return @{@"Screen":MainScreenKey,@"Enabled":@YES,@"Aspect":@NO,@"Rotate":@NO,@"Threshold":@1,@"NativePressure":@YES,@"Curve":@0,@"Smoothing":@0.55,@"DirectDelivery":@NO,@"SessionDelivery":@YES,@"PenButton1":@1,@"PenButton2":@2,@"PressureLow":@35,@"PressureMid":@50,@"PressureHigh":@65};
+    return @{@"Screen":MainScreenKey,@"Aspect":@NO,@"Rotate":@NO,@"Threshold":@1,@"NativePressure":@YES,@"Curve":@0,@"Smoothing":@0.55,@"DirectDelivery":@NO,@"SessionDelivery":@YES,@"PenButton1":@1,@"PenButton2":@2,@"PressureLow":@35,@"PressureMid":@50,@"PressureHigh":@65};
 }
 static NSString *screenKey(CGDirectDisplayID d) {
     CFUUIDRef uuid=CGDisplayCreateUUIDFromDisplayID(d);
@@ -120,6 +120,67 @@ static CGDirectDisplayID screenID(NSScreen *s) {
 - (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; self.needsDisplay=YES; }
 @end
 
+/* One appearance-aware, fixed-size battery indicator; percent stays inside
+ * the outline, even at 0% or while charging. No polling or animation here. */
+@interface PenBatteryView : NSView
+- (void)showBattery:(PenBattery)value known:(BOOL)known;
+@end
+
+@implementation PenBatteryView {
+    PenBattery _battery;
+    BOOL _known;
+}
+- (void)showBattery:(PenBattery)value known:(BOOL)known {
+    if (_known==known && (!known ||
+        (_battery.percent==value.percent && _battery.charging==value.charging))) return;
+    _battery=value;
+    _known=known;
+    self.needsDisplay=YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    (void)dirty;
+    NSRect body=NSMakeRect(1,4,NSWidth(self.bounds)-7,16);
+    NSBezierPath *outline=[NSBezierPath bezierPathWithRoundedRect:body xRadius:4 yRadius:4];
+    NSColor *tint=NSColor.secondaryLabelColor;
+    if (_known) {
+        if (_battery.charging) tint=NSColor.systemGreenColor;
+        else if (_battery.percent<10) tint=NSColor.systemRedColor;
+        else if (_battery.percent<20) tint=NSColor.systemOrangeColor;
+        else tint=NSColor.labelColor;
+    }
+    [[tint colorWithAlphaComponent:.07] setFill]; [outline fill];
+    if (_known && _battery.percent) {
+        [NSGraphicsContext saveGraphicsState]; [outline addClip];
+        [[tint colorWithAlphaComponent:.23] setFill];
+        NSRectFill(NSMakeRect(NSMinX(body),NSMinY(body),NSWidth(body)*MIN(100u,(unsigned)_battery.percent)/100.0,NSHeight(body)));
+        [NSGraphicsContext restoreGraphicsState];
+    }
+    [[tint colorWithAlphaComponent:.8] setStroke]; outline.lineWidth=1; [outline stroke];
+    [[tint colorWithAlphaComponent:.8] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMaxX(body)+2,9,3,6) xRadius:1 yRadius:1] fill];
+
+    BOOL charging=_known && _battery.charging;
+    if (charging) {
+        NSBezierPath *bolt=[NSBezierPath bezierPath];
+        [bolt moveToPoint:NSMakePoint(10,18)];
+        [bolt lineToPoint:NSMakePoint(5,11)];
+        [bolt lineToPoint:NSMakePoint(9,11)];
+        [bolt lineToPoint:NSMakePoint(8,6)];
+        [bolt lineToPoint:NSMakePoint(14,14)];
+        [bolt lineToPoint:NSMakePoint(10,14)];
+        [bolt closePath]; [tint setFill]; [bolt fill];
+    }
+    NSString *value=_known?[NSString stringWithFormat:@"%u%%",(unsigned)_battery.percent]:@"—";
+    NSDictionary *attributes=@{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName:_known?NSColor.labelColor:NSColor.secondaryLabelColor};
+    NSSize size=[value sizeWithAttributes:attributes];
+    CGFloat centerX=NSMidX(body)+(charging?6:0);
+    [value drawAtPoint:NSMakePoint(floor(centerX-size.width/2),
+        floor(NSMidY(body)-size.height/2)) withAttributes:attributes];
+}
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; self.needsDisplay=YES; }
+@end
+
 /* Diagnostic canvas renders delivered AppKit mouse events, without applying
  * a second smoothing filter. Bounded history; no work when not drawing. */
 @interface PenTestView : NSView
@@ -188,7 +249,7 @@ static CGDirectDisplayID screenID(NSScreen *s) {
 @interface MiniPen : NSObject <NSApplicationDelegate,NSWindowDelegate,NSPopoverDelegate> {
     IOHIDManagerRef manager;
     CGEventSourceRef eventSource;
-    BOOL attached, enabled, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure, inProximity;
+    BOOL attached, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure, inProximity;
     unsigned threshold, strokeHold, pressure, curve, sideBits;
     double pressureAnchors[3], pressureTable[PEN_PRESSURE_MAX+1];
     PenAction buttonOne, buttonTwo, heldMouse;
@@ -224,7 +285,7 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     NSString *hidError;
     NSWindow *window;
     NSPopUpButton *screens, *curveMenu;
-    NSSwitch *enableBox, *aspectBox, *rotateBox, *nativeBox;
+    NSSwitch *aspectBox, *rotateBox, *nativeBox;
     NSMenuItem *directItem, *sessionItem;
     NSSegmentedControl *profileControl;
     NSPopover *diagnosticPopover, *curvePopover;
@@ -245,9 +306,8 @@ static CGDirectDisplayID screenID(NSScreen *s) {
     NSTextField *tipValue, *statusLabel, *permissionLabel, *pressureLabel;
     PenPressureMeter *pressureBar;
     NSStatusItem *statusItem;
-    NSMenuItem *pauseItem, *batteryItem;
-    NSImageView *batteryIcon;
-    NSTextField *batteryLabel;
+    NSMenuItem *batteryItem;
+    PenBatteryView *batteryView;
     PenBattery battery;
     BOOL batteryKnown, batteryFromSystem;
     IOHIDDeviceRef batteryDevice;
@@ -442,26 +502,16 @@ static const int64_t PenDeviceID=0x377056a;
     postedPointValid=NO;
 }
 - (void)refreshBattery {
-    NSString *value=@"—";
     NSString *description=@"Заряд планшета: нет данных";
-    NSString *symbol=@"battery.0";
-    NSColor *color=NSColor.secondaryLabelColor;
-    if (batteryKnown) {
-        value=[NSString stringWithFormat:@"%u%%",(unsigned)battery.percent];
-        description=[NSString stringWithFormat:@"Заряд планшета: %@%@",value,batteryFromSystem?@" · macOS (статус зарядки неизвестен)":battery.charging?@" · зарядка":@""];
-        if (battery.charging) { symbol=@"battery.100.bolt"; color=NSColor.systemGreenColor; }
-        else {
-            symbol=battery.percent>=88?@"battery.100":battery.percent>=63?@"battery.75":battery.percent>=38?@"battery.50":battery.percent>=13?@"battery.25":@"battery.0";
-            color=battery.percent<10?NSColor.systemRedColor:battery.percent<20?NSColor.systemOrangeColor:NSColor.labelColor;
-        }
+    if (batteryKnown)
+        description=[NSString stringWithFormat:@"Заряд планшета: %u%%%@",(unsigned)battery.percent,
+            batteryFromSystem?@" · macOS (статус зарядки неизвестен)":battery.charging?@" · зарядка":@""];
+    [batteryView showBattery:battery known:batteryKnown];
+    if (![batteryView.toolTip isEqualToString:description]) {
+        batteryView.toolTip=description;
+        [batteryView setAccessibilityLabel:description];
     }
-    NSImage *image=[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:description];
-    if (!image) image=[NSImage imageWithSystemSymbolName:@"battery.100" accessibilityDescription:description];
-    batteryIcon.image=image; batteryIcon.contentTintColor=color;
-    batteryIcon.toolTip=description;
-    batteryLabel.stringValue=value; batteryLabel.textColor=color; batteryLabel.toolTip=description;
-    [batteryLabel setAccessibilityLabel:description];
-    batteryItem.title=description;
+    if (![batteryItem.title isEqualToString:description]) batteryItem.title=description;
 }
 - (void)resetBattery {
     if (batteryDevice) { CFRelease(batteryDevice); batteryDevice=NULL; }
@@ -512,7 +562,7 @@ static const int64_t PenDeviceID=0x377056a;
     if (!count) return;
     ++packetCount; sampleCount+=count;
     BOOL visible=window.isVisible && !window.isMiniaturized;
-    if ((enabled && permissionPost && targetValid) || visible) reportTime=monotonicSeconds();
+    if ((permissionPost && targetValid) || visible) reportTime=monotonicSeconds();
     BOOL wasActive=lastPacket!=0, wasPressed=pressed;
     unsigned oldPressure=pressure;
     for (size_t i=0;i<count;i++) [self processPen:samples[i]];
@@ -527,7 +577,7 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)processPen:(Pen)p {
     attached=YES;
     pressure=p.pressure;
-    if (!enabled || !permissionPost || !p.near || !targetValid) {
+    if (!permissionPost || !p.near || !targetValid) {
         if (pressed || inProximity || watchdogTimer) [self releasePen];
         return;
     }
@@ -615,15 +665,12 @@ static const int64_t PenDeviceID=0x377056a;
     if (hidError) { state=hidError; color=NSColor.systemRedColor; }
     else if (!attached) { state=@"Ожидание Bluetooth-планшета"; color=NSColor.secondaryLabelColor; }
     else if (!permissionPost) { state=@"Планшет найден · нужен доступ"; color=NSColor.systemOrangeColor; }
-    else if (!enabled) { state=@"Планшет подключён · пауза"; color=NSColor.systemOrangeColor; }
     else if (lastPacket==0) { state=@"Планшет найден · поднесите перо"; color=NSColor.secondaryLabelColor; }
     else { state=@"Планшет подключён · активно"; color=NSColor.systemGreenColor; }
     if (![shownState isEqualToString:state]) {
         shownState=state;
         statusItem.button.toolTip=[NSString stringWithFormat:@"MiniPen — %@",state];
     }
-    NSString *pause=enabled?@"Приостановить перо":@"Включить перо";
-    if (![pauseItem.title isEqualToString:pause]) pauseItem.title=pause;
     if (!window.isVisible) return;
     if (![statusLabel.stringValue isEqualToString:state]) {
         statusLabel.stringValue=state; statusLabel.textColor=color; statusLabel.toolTip=state;
@@ -640,12 +687,12 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (void)updatePressureMeter {
     if (!window.isVisible || window.isMiniaturized) return;
-    NSString *state=pressed?@"Касание":!enabled?@"Пауза":!permissionPost?@"Нет доступа":
+    NSString *state=pressed?@"Касание":!permissionPost?@"Нет доступа":
         pressure==0?@"Нет касания":pressure<threshold?@"Ниже порога":@"Без штриха";
     unsigned mapped=(unsigned)lround(PEN_PRESSURE_MAX*pen_pressure_lookup(pressureTable,pressure));
     BOOL changed=livePressureBar.value!=mapped;
+    if (changed) [livePressureBar target:mapped];
     if (changed || meterState!=state) {
-        [livePressureBar target:mapped];
         livePressureLabel.stringValue=[NSString stringWithFormat:@"%@ · %u / %u",state,mapped,PEN_PRESSURE_MAX];
         meterState=state;
     }
@@ -679,7 +726,8 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (void)refreshPermissionLabel {
     if (!diagnosticPopover.shown) return;
-    permissionLabel.stringValue=[NSString stringWithFormat:@"Курсор: %@  ·  Ввод: %@",permissionPost?@"разрешён":@"нет доступа",permissionListen?@"разрешён":@"проверьте доступ"];
+    NSString *value=[NSString stringWithFormat:@"Курсор: %@  ·  Ввод: %@",permissionPost?@"разрешён":@"нет доступа",permissionListen?@"разрешён":@"проверьте доступ"];
+    if (![permissionLabel.stringValue isEqualToString:value]) permissionLabel.stringValue=value;
 }
 - (void)watchdog:(NSTimer *)sender {
     (void)sender;
@@ -692,12 +740,16 @@ static const int64_t PenDeviceID=0x377056a;
     BOOL oldListen=permissionListen, oldPost=permissionPost;
     permissionPost=CGPreflightPostEventAccess(); permissionListen=CGPreflightListenEventAccess();
     if (oldPost && !permissionPost) [self releasePen];
-    if (!oldListen && permissionListen && !attached) [self startHID];
     if (oldListen!=permissionListen || oldPost!=permissionPost) [self refreshPermissionLabel];
-    // Also expire the raw reading when paused or permission is missing.
+    // Expire the raw reading when there is no active input.
     if (pressure && !lastPacket && monotonicSeconds()-reportTime>.6) pressure=0;
-    [self readSystemBattery];
-    [self refreshStatus];
+    if (!oldListen && permissionListen && !attached) {
+        // startHID resets the battery, reads it on attachment and refreshes status.
+        [self startHID];
+    } else {
+        [self readSystemBattery];
+        [self refreshStatus];
+    }
     if (!uiTimer && window.isVisible) [self updateDiagnostics];
 }
 - (void)updateUI:(NSTimer *)sender {
@@ -775,7 +827,7 @@ static const int64_t PenDeviceID=0x377056a;
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     [d registerDefaults:defaultPrefs()];
     selected=[d stringForKey:@"Screen"] ?: MainScreenKey;
-    enabled=[d boolForKey:@"Enabled"]; aspect=[d boolForKey:@"Aspect"]; rotate=[d boolForKey:@"Rotate"];
+    aspect=[d boolForKey:@"Aspect"]; rotate=[d boolForKey:@"Rotate"];
     nativePressure=[d boolForKey:@"NativePressure"]; curve=(unsigned)MAX(0,MIN(PEN_CURVE_CUSTOM,[d integerForKey:@"Curve"]));
     double minimum=0;
     for (unsigned i=0;i<3;i++) {
@@ -791,7 +843,6 @@ static const int64_t PenDeviceID=0x377056a;
     buttonTwo=pen_action_from_pref([d integerForKey:@"PenButton2"]);
 }
 - (void)syncControls {
-    enableBox.state=enabled;
     directItem.state=directDelivery;
     sessionItem.state=sessionDelivery;
     [buttonOneMenu selectItemWithTag:buttonOne]; [buttonTwoMenu selectItemWithTag:buttonTwo];
@@ -805,11 +856,6 @@ static const int64_t PenDeviceID=0x377056a;
     [self refreshStatus];
 }
 - (void)changeScreen:(id)sender { (void)sender; selected=screens.selectedItem.representedObject ?: MainScreenKey; [self resolveTarget]; [NSUserDefaults.standardUserDefaults setObject:selected forKey:@"Screen"]; }
-- (void)toggleEnabled:(id)sender {
-    enabled=sender==enableBox?enableBox.state==NSControlStateValueOn:!enabled;
-    [self releasePen]; enableBox.state=enabled;
-    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:@"Enabled"]; [self refreshStatus];
-}
 - (void)changeMapping:(id)sender { (void)sender; [self releasePen]; aspect=aspectBox.state==NSControlStateValueOn; rotate=rotateBox.state==NSControlStateValueOn; [self updateMapping]; NSUserDefaults *d=NSUserDefaults.standardUserDefaults; [d setBool:aspect forKey:@"Aspect"]; [d setBool:rotate forKey:@"Rotate"]; }
 - (void)syncTip {
     tipSlider.doubleValue=pen_tip_to_slider(threshold);
@@ -843,7 +889,7 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (void)changeDelivery:(id)sender {
     (void)sender; [self flushMotion]; directDelivery=!directDelivery; directItem.state=directDelivery;
-    [NSUserDefaults.standardUserDefaults setBool:directDelivery forKey:@"DirectDelivery"]; [self refreshStatus];
+    [NSUserDefaults.standardUserDefaults setBool:directDelivery forKey:@"DirectDelivery"];
 }
 - (void)changeSmoothing:(id)sender {
     (void)sender;
@@ -922,7 +968,7 @@ static const int64_t PenDeviceID=0x377056a;
     (void)sender;
     if (!CGPreflightPostEventAccess()) CGRequestPostEventAccess();
     if (!CGPreflightListenEventAccess()) CGRequestListenEventAccess();
-    [self poll:nil]; [self refreshPermissionLabel];
+    [self poll:nil];
     NSAlert *alert=[[NSAlert alloc] init]; alert.messageText=@"Разрешения MiniPen";
     alert.informativeText=@"System Settings → Privacy & Security. Разрешите MiniPen управление курсором (Device Control and Data Access / Accessibility) и, если нужно, Input Monitoring. После изменений полностью закройте MiniPen и откройте его снова.";
     [alert addButtonWithTitle:@"OK"]; [alert beginSheetModalForWindow:window completionHandler:nil];
@@ -1043,25 +1089,17 @@ static const int64_t PenDeviceID=0x377056a;
 
     // One compact status row: fixed-width controls, equal 12 pt gaps.
     // No duplicate application identity; the native title bar already names it.
-    const CGFloat moreWidth=32, switchWidth=40, batteryWidth=24, valueWidth=36;
+    const CGFloat moreWidth=32, batteryWidth=64;
     const CGFloat moreX=width-margin-moreWidth;
-    const CGFloat switchX=moreX-gap-switchWidth;
-    const CGFloat valueX=switchX-gap-valueWidth;
-    const CGFloat batteryX=valueX-gap-batteryWidth;
+    const CGFloat batteryX=moreX-gap-batteryWidth;
     const CGFloat labelY=actionY+(actionHeight-16)/2;
     statusLabel=[self label:@"Ожидание Bluetooth-планшета" frame:NSMakeRect(margin,labelY,batteryX-gap-margin,16) parent:v];
     statusLabel.font=[NSFont systemFontOfSize:12]; statusLabel.textColor=NSColor.secondaryLabelColor;
     statusLabel.lineBreakMode=NSLineBreakByTruncatingTail;
-    batteryIcon=[[NSImageView alloc] initWithFrame:NSMakeRect(batteryX,labelY,batteryWidth,16)];
-    batteryIcon.imageScaling=NSImageScaleProportionallyDown; [v addSubview:batteryIcon];
-    // Reserve room for 100% so battery updates never move the controls.
-    batteryLabel=[self label:@"—" frame:NSMakeRect(valueX,labelY,valueWidth,16) parent:v];
-    batteryLabel.font=[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-    batteryLabel.alignment=NSTextAlignmentCenter;
-    enableBox=[[NSSwitch alloc] initWithFrame:NSMakeRect(switchX,actionY,switchWidth,actionHeight)];
-    enableBox.controlSize=NSControlSizeSmall; enableBox.target=self; enableBox.action=@selector(toggleEnabled:);
-    enableBox.toolTip=@"Включить или приостановить перо";
-    [enableBox setAccessibilityLabel:@"Перо"]; [v addSubview:enableBox];
+    batteryView=[[PenBatteryView alloc] initWithFrame:NSMakeRect(batteryX,actionY,batteryWidth,actionHeight)];
+    [batteryView setAccessibilityElement:YES];
+    [batteryView setAccessibilityRole:NSAccessibilityImageRole];
+    [v addSubview:batteryView];
     moreButton=[self button:@"⋯" frame:NSMakeRect(moreX,actionY,moreWidth,actionHeight) action:@selector(showMore:) parent:v];
     moreButton.toolTip=@"Дополнительные настройки"; [moreButton setAccessibilityLabel:@"Дополнительные настройки"];
     NSMenu *more=[[NSMenu alloc] initWithTitle:@"Дополнительно"]; more.autoenablesItems=NO;
@@ -1208,7 +1246,6 @@ static const int64_t PenDeviceID=0x377056a;
     batteryItem.enabled=NO; [menu addItem:batteryItem];
     [menu addItem:NSMenuItem.separatorItem];
     [self menuItem:@"Настройки MiniPen…" action:@selector(showSettings:) symbol:nil menu:menu];
-    pauseItem=[self menuItem:@"Приостановить перо" action:@selector(toggleEnabled:) symbol:nil menu:menu];
     [self menuItem:@"Переподключить" action:@selector(reconnect:) symbol:nil menu:menu];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *quit=[menu addItemWithTitle:@"Выйти из MiniPen" action:@selector(terminate:) keyEquivalent:@"q"]; quit.target=NSApp;
