@@ -361,7 +361,7 @@ static const int64_t PenDeviceID=0x377056a;
     (void)unused;
     @autoreleasepool {
         loop=CFRunLoopGetCurrent(); CFRetain(loop);
-        NSMachPort *port=[NSMachPort port];
+        NSPort *port=[NSMachPort port];
         [NSRunLoop.currentRunLoop addPort:port forMode:NSDefaultRunLoopMode];
         eventSource=CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
         dispatch_semaphore_signal(ready);
