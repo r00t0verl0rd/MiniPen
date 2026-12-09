@@ -73,6 +73,6 @@ done:
     if (source) CFRelease(source);
     if (input) CFRelease(input);
     if (output) CFRelease(output);
-    if (status) fputs("Could not prepare MiniPen app icon.\n", stderr);
+    if (status) fputs("Could not prepare PenFlow app icon.\n", stderr);
     return status;
 }

@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: minipen-${{ github.ref }}
+  group: penflow-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   macos:
@@ -17,9 +17,9 @@ jobs:
       - name: Build signed application and test portable core
         run: bash build.sh
       - name: Dedicated input thread and timer regression
-        run: MiniPen.app/Contents/MacOS/MiniPen --test-input
+        run: PenFlow.app/Contents/MacOS/PenFlow --test-input
       - name: Upload app
         uses: actions/upload-artifact@v4
         with:
-          name: MiniPen-macOS
-          path: MiniPen.app
+          name: PenFlow-macOS
+          path: PenFlow.app

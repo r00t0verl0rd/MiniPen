@@ -1,5 +1,5 @@
-#ifndef MINIPEN_CORE_H
-#define MINIPEN_CORE_H
+#ifndef PENFLOW_CORE_H
+#define PENFLOW_CORE_H
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

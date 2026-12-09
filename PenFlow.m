@@ -367,7 +367,7 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)start {
     if (thread) return;
     thread=[[NSThread alloc] initWithTarget:self selector:@selector(runInput:) object:nil];
-    thread.name=@"MiniPen.HID"; thread.qualityOfService=NSQualityOfServiceUserInteractive;
+    thread.name=@"PenFlow.HID"; thread.qualityOfService=NSQualityOfServiceUserInteractive;
     [thread start];
     dispatch_semaphore_wait(ready,DISPATCH_TIME_FOREVER);
 }
@@ -677,7 +677,7 @@ static const int64_t PenDeviceID=0x377056a;
         if (IOHIDDeviceConformsTo(device,0xff0d,1) || IOHIDDeviceConformsTo(device,0xff00,0x0a)) {
             const uint8_t mode[]={0x02,0x02};
             IOReturn rc=IOHIDDeviceSetReport(device,kIOHIDReportTypeFeature,0x02,mode,sizeof(mode));
-            if (rc!=kIOReturnSuccess) NSLog(@"MiniPen: USB tablet-mode feature report: 0x%08x",(unsigned)rc);
+            if (rc!=kIOReturnSuccess) NSLog(@"PenFlow: USB tablet-mode feature report: 0x%08x",(unsigned)rc);
         }
     }
     hidFailure=0;
@@ -828,7 +828,7 @@ static const int64_t PenDeviceID=0x377056a;
 }
 @end
 
-@interface MiniPen : NSObject <NSApplicationDelegate,NSWindowDelegate,NSPopoverDelegate> {
+@interface PenFlow : NSObject <NSApplicationDelegate,NSWindowDelegate,NSPopoverDelegate> {
     PenInputEngine *input;
     NSTimer *inputUITimer;
     double maxReportTime,maxQueueDelay;
@@ -901,7 +901,7 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)readInputSnapshot;
 @end
 
-@implementation MiniPen
+@implementation PenFlow
 - (void)publishInputConfig {
     if (!input) return;
     PenInputConfig config={0};
@@ -966,7 +966,7 @@ static const int64_t PenDeviceID=0x377056a;
     }
     if (![shownState isEqualToString:state]) {
         shownState=state;
-        statusItem.button.toolTip=[NSString stringWithFormat:@"MiniPen — %@",state];
+        statusItem.button.toolTip=[NSString stringWithFormat:@"PenFlow — %@",state];
     }
     if (!window.isVisible) return;
     if (![statusLabel.stringValue isEqualToString:state]) {
@@ -1253,8 +1253,8 @@ static const int64_t PenDeviceID=0x377056a;
     if (!CGPreflightPostEventAccess()) CGRequestPostEventAccess();
     if (!CGPreflightListenEventAccess()) CGRequestListenEventAccess();
     [self poll:nil];
-    NSAlert *alert=[[NSAlert alloc] init]; alert.messageText=@"Разрешения MiniPen";
-    alert.informativeText=@"System Settings → Privacy & Security. Разрешите MiniPen управление курсором (Device Control and Data Access / Accessibility) и, если нужно, Input Monitoring. После изменений полностью закройте MiniPen и откройте его снова.";
+    NSAlert *alert=[[NSAlert alloc] init]; alert.messageText=@"Разрешения PenFlow";
+    alert.informativeText=@"System Settings → Privacy & Security. Разрешите PenFlow управление курсором (Device Control and Data Access / Accessibility) и, если нужно, Input Monitoring. После изменений полностью закройте PenFlow и откройте его снова.";
     [alert addButtonWithTitle:@"OK"]; [alert beginSheetModalForWindow:window completionHandler:nil];
 }
 - (void)reconnect:(id)sender {
@@ -1326,7 +1326,7 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (void)confirmReset:(id)sender {
     (void)sender;
-    NSAlert *alert=[[NSAlert alloc] init]; alert.messageText=@"Сбросить настройки MiniPen?";
+    NSAlert *alert=[[NSAlert alloc] init]; alert.messageText=@"Сбросить настройки PenFlow?";
     alert.informativeText=@"Все параметры пера, кнопок и экрана вернутся к значениям по умолчанию.";
     [alert addButtonWithTitle:@"Сбросить"]; [alert addButtonWithTitle:@"Отмена"];
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
@@ -1365,7 +1365,7 @@ static const int64_t PenDeviceID=0x377056a;
     const CGFloat documentHeight=actionY+actionHeight+margin;
     CGFloat height=MIN(documentHeight,MAX(320.0,NSScreen.mainScreen.visibleFrame.size.height-50.0));
     window=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,width,height) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable backing:NSBackingStoreBuffered defer:NO];
-    window.title=@"MiniPen"; window.releasedWhenClosed=NO; window.delegate=self;
+    window.title=@"PenFlow"; window.releasedWhenClosed=NO; window.delegate=self;
     NSScrollView *scroll=[[NSScrollView alloc] initWithFrame:window.contentView.bounds];
     scroll.autoresizingMask=NSViewWidthSizable|NSViewHeightSizable; scroll.hasVerticalScroller=YES; scroll.autohidesScrollers=YES; scroll.scrollerStyle=NSScrollerStyleOverlay; scroll.drawsBackground=NO;
     NSView *v=[[NSView alloc] initWithFrame:NSMakeRect(0,0,width,documentHeight)];
@@ -1395,7 +1395,7 @@ static const int64_t PenDeviceID=0x377056a;
     [self menuItem:@"Переподключить" action:@selector(reconnect:) symbol:@"arrow.triangle.2.circlepath" menu:more];
     [self menuItem:@"Сбросить настройки…" action:@selector(confirmReset:) symbol:@"arrow.counterclockwise" menu:more];
     [more addItem:NSMenuItem.separatorItem];
-    [self menuItem:@"О MiniPen" action:@selector(about:) symbol:@"info.circle" menu:more];
+    [self menuItem:@"О PenFlow" action:@selector(about:) symbol:@"info.circle" menu:more];
     moreButton.menu=more;
 
     NSView *pen=[self card:NSMakeRect(margin,upperY,leftWidth,upperHeight) title:@"Перо и письмо" symbol:@"pencil.tip" parent:v];
@@ -1525,16 +1525,16 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)windowDidDeminiaturize:(NSNotification *)n { (void)n; [self startInputUITimer]; [self refreshStatus]; }
 - (void)makeMenu {
     statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    NSImage *img=[NSImage imageWithSystemSymbolName:@"pencil.tip" accessibilityDescription:@"MiniPen"];
+    NSImage *img=[NSImage imageWithSystemSymbolName:@"pencil.tip" accessibilityDescription:@"PenFlow"];
     if (img) { img.template=YES; statusItem.button.image=img; } else statusItem.button.title=@"Pen";
     NSMenu *menu=[[NSMenu alloc] init];
     batteryItem=[[NSMenuItem alloc] initWithTitle:@"Заряд планшета: нет данных" action:NULL keyEquivalent:@""];
     batteryItem.enabled=NO; [menu addItem:batteryItem];
     [menu addItem:NSMenuItem.separatorItem];
-    [self menuItem:@"Настройки MiniPen…" action:@selector(showSettings:) symbol:nil menu:menu];
+    [self menuItem:@"Настройки PenFlow…" action:@selector(showSettings:) symbol:nil menu:menu];
     [self menuItem:@"Переподключить" action:@selector(reconnect:) symbol:nil menu:menu];
     [menu addItem:NSMenuItem.separatorItem];
-    NSMenuItem *quit=[menu addItemWithTitle:@"Выйти из MiniPen" action:@selector(terminate:) keyEquivalent:@"q"]; quit.target=NSApp;
+    NSMenuItem *quit=[menu addItemWithTitle:@"Выйти из PenFlow" action:@selector(terminate:) keyEquivalent:@"q"]; quit.target=NSApp;
     statusItem.menu=menu;
     [self refreshBattery];
 }
@@ -1567,7 +1567,7 @@ int main(int argc,const char *argv[]) {
         }
         NSApplication *app=NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        __attribute__((objc_precise_lifetime)) MiniPen *delegate=[[MiniPen alloc] init]; app.delegate=delegate;
+        __attribute__((objc_precise_lifetime)) PenFlow *delegate=[[PenFlow alloc] init]; app.delegate=delegate;
         [app run];
         (void)delegate;
     }

@@ -11,4 +11,4 @@
 # Local Xcode settings
 xcuserdata/
 *.xcuserstate
-/.minipen-build.*/
+/.penflow-build.*/
