@@ -260,7 +260,7 @@ typedef struct {
 } PenInputConfig;
 typedef struct { CFIndex length; int first,b44,b45; BOOL valid; } PenBatteryReport;
 typedef struct {
-    BOOL attached,pressed,batteryKnown,batteryFromSystem;
+    BOOL attached,pressed,batteryKnown,batteryFromSystem,usbConnected;
     unsigned pressure,sideBits;
     unsigned long packetCount,sampleCount,sentCount,overflowCount,catchupCount;
     double lastPacket,reportTime,maxReportTime,maxQueueDelay;
@@ -310,7 +310,9 @@ static NSTimer *inputTimer(id target, SEL action,double interval,double toleranc
     int32_t hidFailure;
     PenBattery battery;
     BOOL batteryKnown,batteryFromSystem;
-    IOHIDDeviceRef batteryDevice;
+    IOHIDDeviceRef activeDevice;
+    NSMutableSet *devices;
+    BOOL usbConnected,activeHasPen;
     PenBatteryReport batteryReports[2];
     uint32_t lastHIDReportID;
     CFIndex lastHIDReportLength;
@@ -325,7 +327,10 @@ static NSTimer *inputTimer(id target, SEL action,double interval,double toleranc
 - (void)receive:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len;
 - (void)processPen:(Pen)p;
 - (void)deviceAttached:(IOHIDDeviceRef)device;
-- (void)deviceRemoved;
+- (void)deviceRemoved:(IOHIDDeviceRef)device;
+- (void)receiveFromDevice:(IOHIDDeviceRef)device report:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len;
+- (void)selectDevice:(IOHIDDeviceRef)device;
+- (IOHIDDeviceRef)preferredDevice;
 - (void)publishSnapshot;
 - (void)startHID;
 - (void)stopHID;
@@ -338,11 +343,20 @@ static void matchCallback(void *ctx, IOReturn result, void *sender, IOHIDDeviceR
     if (result==kIOReturnSuccess) [(__bridge PenInputEngine *)ctx deviceAttached:dev];
 }
 static void removeCallback(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef dev) {
-    (void)result; (void)sender; (void)dev; [(__bridge PenInputEngine *)ctx deviceRemoved];
+    (void)result; (void)sender; [(__bridge PenInputEngine *)ctx deviceRemoved:dev];
 }
 static void reportCallback(void *ctx, IOReturn result, void *sender, IOHIDReportType type, uint32_t rid, uint8_t *bytes, CFIndex len) {
-    (void)sender; (void)type;
-    if (result==kIOReturnSuccess && len>0) [(__bridge PenInputEngine *)ctx receive:rid bytes:bytes length:len];
+    (void)type;
+    if (result==kIOReturnSuccess && sender && len>0)
+        [(__bridge PenInputEngine *)ctx receiveFromDevice:(IOHIDDeviceRef)sender report:rid bytes:bytes length:len];
+}
+static BOOL deviceUsesUSB(IOHIDDeviceRef device) {
+    if (!device) return NO;
+    CFTypeRef value=IOHIDDeviceGetProperty(device,CFSTR("ProductID"));
+    int product=0;
+    return value && CFGetTypeID(value)==CFNumberGetTypeID() &&
+        CFNumberGetValue((CFNumberRef)value,kCFNumberIntType,&product) &&
+        pen_usb_product((unsigned)product);
 }
 @implementation PenInputEngine
 static const int64_t PenDeviceID=0x377056a;
@@ -393,10 +407,13 @@ static const int64_t PenDeviceID=0x377056a;
         // Exercise the real decoder and worker timer without injecting input.
         uint8_t bytes[8]={0xe0,10,0,20,0,100,0,0};
         [self receive:0x81 bytes:bytes length:sizeof(bytes)];
+        usbConnected=YES;
+        uint8_t usb[10]={0x10,0x20,10,0,0,20,0,0,200,0};
+        [self receive:0x10 bytes:usb length:sizeof(usb)];
         NSTimer *timer=[NSTimer timerWithTimeInterval:.002 repeats:NO block:^(NSTimer *unused) {
             (void)unused;
             PenInputSnapshot value=[self snapshot];
-            ok=value.packetCount==1 && value.sampleCount==1 && value.pressure==100 && !value.pressed;
+            ok=value.packetCount==2 && value.sampleCount==2 && value.pressure==200 && value.usbConnected && !value.pressed;
             dispatch_semaphore_signal(done);
         }];
         [NSRunLoop.currentRunLoop addTimer:timer forMode:NSDefaultRunLoopMode];
@@ -432,7 +449,7 @@ static const int64_t PenDeviceID=0x377056a;
 }]; }
 - (void)publishSnapshot {
     PenInputSnapshot next={0};
-    next.attached=attached; next.pressed=pressed; next.pressure=pressure; next.sideBits=sideBits;
+    next.attached=attached; next.pressed=pressed; next.pressure=pressure; next.sideBits=sideBits; next.usbConnected=usbConnected;
     next.packetCount=packetCount; next.sampleCount=sampleCount; next.sentCount=sentCount;
     next.overflowCount=overflowCount; next.catchupCount=catchupCount;
     next.lastPacket=lastPacket; next.reportTime=reportTime; next.hidFailure=hidFailure;
@@ -612,16 +629,16 @@ static const int64_t PenDeviceID=0x377056a;
     postedPointValid=NO; queueSince=0;
 }
 - (void)resetBattery {
-    if (batteryDevice) { CFRelease(batteryDevice); batteryDevice=NULL; }
+    if (activeDevice) { CFRelease(activeDevice); activeDevice=NULL; }
     for (unsigned i=0;i<2;i++) batteryReports[i].length=0;
     lastHIDReportLength=0;
     batteryKnown=NO; batteryFromSystem=NO; [self publishSnapshot];
 }
 - (void)readSystemBattery {
-    if (!batteryDevice || (batteryKnown && !batteryFromSystem)) return;
+    if (!activeDevice || (batteryKnown && !batteryFromSystem)) return;
     // Optional real OS-provided percentage from this exact matched Wacom.
     // No Bluetooth requests and no use of the Mac's internal battery.
-    CFTypeRef value=IOHIDDeviceGetProperty(batteryDevice,CFSTR("BatteryPercent"));
+    CFTypeRef value=IOHIDDeviceGetProperty(activeDevice,CFSTR("BatteryPercent"));
     int percent=-1;
     if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
         !CFNumberGetValue((CFNumberRef)value,kCFNumberIntType,&percent) || percent<0 || percent>100) {
@@ -635,16 +652,62 @@ static const int64_t PenDeviceID=0x377056a;
         [self publishSnapshot];
     }
 }
-- (void)deviceAttached:(IOHIDDeviceRef)device {
-    if (!batteryDevice && device) { batteryDevice=device; CFRetain(batteryDevice); }
-    attached=YES; hidFailure=0; [self readSystemBattery]; [self publishSnapshot];
+- (IOHIDDeviceRef)preferredDevice {
+    IOHIDDeviceRef fallback=NULL;
+    for (id object in devices) {
+        IOHIDDeviceRef device=(__bridge IOHIDDeviceRef)object;
+        if (deviceUsesUSB(device)) return device;
+        if (!fallback) fallback=device;
+    }
+    return fallback;
 }
-- (void)deviceRemoved { attached=NO; pressure=0; [self resetBattery]; [self releasePen]; [self publishSnapshot]; }
+- (void)selectDevice:(IOHIDDeviceRef)device {
+    if (activeDevice==device) return;
+    [self releasePen]; pressure=0; [self resetBattery];
+    activeHasPen=NO; usbConnected=deviceUsesUSB(device);
+    if (device) { activeDevice=device; CFRetain(activeDevice); }
+    attached=device!=NULL;
+    [self readSystemBattery]; [self publishSnapshot];
+}
+- (void)deviceAttached:(IOHIDDeviceRef)device {
+    if (!device || !devices || [devices containsObject:(__bridge id)device]) return;
+    [devices addObject:(__bridge id)device];
+    if (deviceUsesUSB(device)) {
+        // Enable tablet reporting mode on the vendor digitizer collection only.
+        if (IOHIDDeviceConformsTo(device,0xff0d,1) || IOHIDDeviceConformsTo(device,0xff00,0x0a)) {
+            const uint8_t mode[]={0x02,0x02};
+            IOReturn rc=IOHIDDeviceSetReport(device,kIOHIDReportTypeFeature,0x02,mode,sizeof(mode));
+            if (rc!=kIOReturnSuccess) NSLog(@"MiniPen: USB tablet-mode feature report: 0x%08x",(unsigned)rc);
+        }
+    }
+    hidFailure=0;
+    if (!activeDevice || (!activeHasPen && deviceUsesUSB(device) && !usbConnected))
+        [self selectDevice:device];
+    [self publishSnapshot];
+}
+- (void)deviceRemoved:(IOHIDDeviceRef)device {
+    if (!device || !devices) return;
+    [devices removeObject:(__bridge id)device];
+    if (device==activeDevice) [self selectDevice:[self preferredDevice]];
+}
+- (void)receiveFromDevice:(IOHIDDeviceRef)device report:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len {
+    if (!devices || ![devices containsObject:(__bridge id)device] || len<=0) return;
+    if (device!=activeDevice) {
+        BOOL incomingUSB=deviceUsesUSB(device);
+        if (!pen_switch_source(activeHasPen,usbConnected,incomingUSB)) return;
+        Pen samples[PEN_REPORT_SAMPLES];
+        size_t count=incomingUSB?decode_usb_pen_report(rid,bytes,(size_t)len,samples):
+            decode_pen_report(rid,bytes,(size_t)len,samples);
+        if (!count) return;
+        [self selectDevice:device];
+    }
+    [self receive:rid bytes:bytes length:len];
+}
 - (void)receive:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len {
     PenBattery reading;
-    BOOL valid=len>0 && decode_pen_battery(rid,bytes,(size_t)len,&reading);
+    BOOL valid=!usbConnected && len>0 && decode_pen_battery(rid,bytes,(size_t)len,&reading);
     lastHIDReportID=rid; lastHIDReportLength=len;
-    if (bytes && len>0 && (rid==0x80 || rid==0x81)) {
+    if (!usbConnected && bytes && len>0 && (rid==0x80 || rid==0x81)) {
         unsigned i=rid-0x80;
         batteryReports[i].length=len; batteryReports[i].first=bytes[0];
         batteryReports[i].b44=len>44?bytes[44]:-1;
@@ -655,8 +718,10 @@ static const int64_t PenDeviceID=0x377056a;
         battery=reading; batteryKnown=YES; batteryFromSystem=NO; [self publishSnapshot];
     }
     Pen samples[PEN_REPORT_SAMPLES];
-    size_t count=decode_pen_report(rid,bytes,(size_t)len,samples);
+    size_t count=usbConnected?decode_usb_pen_report(rid,bytes,(size_t)len,samples):
+        decode_pen_report(rid,bytes,(size_t)len,samples);
     if (!count) { [self publishSnapshot]; return; }
+    activeHasPen=YES;
     double began=monotonicSeconds();
     ++packetCount; sampleCount+=count;
     reportTime=began;
@@ -729,7 +794,8 @@ static const int64_t PenDeviceID=0x377056a;
     hoverValid=!down; if (hoverValid) hoverSample=sample;
 }
 - (void)stopHID {
-    [self releasePen]; attached=NO; pressure=0; [self resetBattery];
+    devices=nil;
+    [self releasePen]; attached=NO; pressure=0; usbConnected=NO; activeHasPen=NO; [self resetBattery];
     if (manager) {
         IOHIDManagerUnscheduleFromRunLoop(manager,CFRunLoopGetCurrent(),kCFRunLoopCommonModes);
         IOHIDManagerClose(manager,kIOHIDOptionsTypeNone); CFRelease(manager); manager=NULL;
@@ -739,8 +805,11 @@ static const int64_t PenDeviceID=0x377056a;
     [self stopHID]; hidFailure=0;
     manager=IOHIDManagerCreate(kCFAllocatorDefault,kIOHIDOptionsTypeNone);
     if (!manager) { hidFailure=-1; [self publishSnapshot]; return; }
-    NSDictionary *matching=@{@"VendorID":@0x056a,@"ProductID":@0x0377};
-    IOHIDManagerSetDeviceMatching(manager,(__bridge CFDictionaryRef)matching);
+    devices=[NSMutableSet set];
+    NSArray *matching=@[@{@"VendorID":@0x056a,@"ProductID":@0x0377},
+                        @{@"VendorID":@0x056a,@"ProductID":@0x0376},
+                        @{@"VendorID":@0x056a,@"ProductID":@0x03c5}];
+    IOHIDManagerSetDeviceMatchingMultiple(manager,(__bridge CFArrayRef)matching);
     IOHIDManagerRegisterDeviceMatchingCallback(manager,matchCallback,(__bridge void *)self);
     IOHIDManagerRegisterDeviceRemovalCallback(manager,removeCallback,(__bridge void *)self);
     IOHIDManagerRegisterInputReportCallback(manager,reportCallback,(__bridge void *)self);
@@ -765,7 +834,7 @@ static const int64_t PenDeviceID=0x377056a;
     double maxReportTime,maxQueueDelay;
     unsigned long catchupCount;
     NSTextField *latencyLabel;
-    BOOL attached, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure;
+    BOOL attached, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure, usbConnected;
     unsigned threshold, pressure, curve, sideBits;
     double pressureAnchors[3], pressureTable[PEN_PRESSURE_MAX+1];
     PenAction buttonOne, buttonTwo;
@@ -849,9 +918,9 @@ static const int64_t PenDeviceID=0x377056a;
     PenInputSnapshot next=[input snapshot];
     BOOL batteryChanged=batteryKnown!=next.batteryKnown || batteryFromSystem!=next.batteryFromSystem ||
         battery.percent!=next.battery.percent || battery.charging!=next.battery.charging;
-    BOOL statusChanged=attached!=next.attached || (lastPacket!=0)!=(next.lastPacket!=0);
+    BOOL statusChanged=attached!=next.attached || usbConnected!=next.usbConnected || (lastPacket!=0)!=(next.lastPacket!=0);
     BOOL pressureChanged=pressure!=next.pressure || pressed!=next.pressed || sideBits!=next.sideBits;
-    attached=next.attached; pressed=next.pressed; pressure=next.pressure; sideBits=next.sideBits;
+    attached=next.attached; usbConnected=next.usbConnected; pressed=next.pressed; pressure=next.pressure; sideBits=next.sideBits;
     lastPacket=next.lastPacket;
     packetCount=next.packetCount; sampleCount=next.sampleCount; sentCount=next.sentCount; overflowCount=next.overflowCount;
     catchupCount=next.catchupCount; maxReportTime=next.maxReportTime; maxQueueDelay=next.maxQueueDelay;
@@ -888,10 +957,13 @@ static const int64_t PenDeviceID=0x377056a;
     NSString *state;
     NSColor *color;
     if (hidError) { state=hidError; color=NSColor.systemRedColor; }
-    else if (!attached) { state=@"Ожидание Bluetooth-планшета"; color=NSColor.secondaryLabelColor; }
-    else if (!permissionPost) { state=@"Планшет найден · нужен доступ"; color=NSColor.systemOrangeColor; }
-    else if (lastPacket==0) { state=@"Планшет найден · поднесите перо"; color=NSColor.secondaryLabelColor; }
-    else { state=@"Планшет подключён · активно"; color=NSColor.systemGreenColor; }
+    else if (!attached) { state=@"Ожидание планшета · USB / Bluetooth"; color=NSColor.secondaryLabelColor; }
+    else {
+        NSString *transport=usbConnected?@"USB":@"Bluetooth";
+        if (!permissionPost) { state=[transport stringByAppendingString:@" · нужен доступ"]; color=NSColor.systemOrangeColor; }
+        else if (lastPacket==0) { state=[transport stringByAppendingString:@" · поднесите перо"]; color=NSColor.secondaryLabelColor; }
+        else { state=[transport stringByAppendingString:@" · активно"]; color=NSColor.systemGreenColor; }
+    }
     if (![shownState isEqualToString:state]) {
         shownState=state;
         statusItem.button.toolTip=[NSString stringWithFormat:@"MiniPen — %@",state];
@@ -1305,7 +1377,7 @@ static const int64_t PenDeviceID=0x377056a;
     const CGFloat moreX=width-margin-moreWidth;
     const CGFloat batteryX=moreX-gap-batteryWidth;
     const CGFloat labelY=actionY+(actionHeight-16)/2;
-    statusLabel=[self label:@"Ожидание Bluetooth-планшета" frame:NSMakeRect(margin,labelY,batteryX-gap-margin,16) parent:v];
+    statusLabel=[self label:@"Ожидание планшета · USB / Bluetooth" frame:NSMakeRect(margin,labelY,batteryX-gap-margin,16) parent:v];
     statusLabel.font=[NSFont systemFontOfSize:12]; statusLabel.textColor=NSColor.secondaryLabelColor;
     statusLabel.lineBreakMode=NSLineBreakByTruncatingTail;
     batteryView=[[PenBatteryView alloc] initWithFrame:NSMakeRect(batteryX,actionY,batteryWidth,actionHeight)];

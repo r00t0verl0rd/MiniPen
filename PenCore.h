@@ -57,6 +57,30 @@ static inline size_t decode_pen_report(unsigned id, const uint8_t *b, size_t n,
     }
     return count;
 }
+/* CTL-4100WL USB: 056a:0376 / 056a:03c5, report 0x10.
+ * LE24 X/Y, LE16 pressure. Reference: OpenTabletDriver CTL-4100WL
+ * configuration and IntuosV2 report. Accept ID-prefixed or stripped reports.
+ * Ignore pad IDs and trailing padding; bit 5 identifies usable proximity. */
+static inline size_t decode_usb_pen_report(unsigned id, const uint8_t *b, size_t n,
+                                           Pen out[PEN_REPORT_SAMPLES]) {
+    if (id!=0x10 || !b || !out || n<9) return 0;
+    /* Known stripped sizes; 0x10 can itself be a proximity-out status. */
+    if (b[0]==0x10 && n!=9 && n!=63 && n!=191) { ++b; --n; }
+    if (n<9) return 0;
+    if (!(b[0]&0x20)) { out[0]=(Pen){0}; return 1; }
+    unsigned x=b[1]|((unsigned)b[2]<<8)|((unsigned)b[3]<<16);
+    unsigned y=b[4]|((unsigned)b[5]<<8)|((unsigned)b[6]<<16);
+    unsigned pressure=b[7]|((unsigned)b[8]<<8);
+    if (x>15200 || y>9500 || pressure>4095) return 0;
+    out[0]=(Pen){(uint16_t)x,(uint16_t)y,(uint16_t)pressure,true,(uint8_t)((b[0]>>1)&3u)};
+    return 1;
+}
+static inline bool pen_usb_product(unsigned product) {
+    return product==0x0376 || product==0x03c5;
+}
+static inline bool pen_switch_source(bool activeHasPen, bool activeUSB, bool incomingUSB) {
+    return !activeHasPen || (!activeUSB && incomingUSB);
+}
 /* Intuos S BT: byte 45 of the wire report (byte 44 without report ID).
  * Linux wacom_intuos_gen3_bt_battery: low seven bits are the percentage,
  * bit seven indicates charging. IOKit can append padding; the battery

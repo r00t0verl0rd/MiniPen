@@ -35,6 +35,38 @@ int main(void) {
     uint8_t padded[360]={0};
     for (unsigned i=0;i<45;i++) padded[i]=report[i+1];
     assert(decode_pen_report(0x81,padded,sizeof padded,batch)==4);
+    // USB: 24-bit X/Y, 16-bit pressure, both IOKit report conventions.
+    uint8_t usb[192]={0x10,0x27,0x60,0x3b,0,0x1c,0x25,0,0xff,0x0f};
+    assert(decode_usb_pen_report(0x10,usb,sizeof usb,batch)==1);
+    assert(batch[0].near && batch[0].x==15200 && batch[0].y==9500 &&
+           batch[0].pressure==4095 && batch[0].buttons==3);
+    assert(decode_usb_pen_report(0x10,usb+1,191,batch)==1 && batch[0].x==15200);
+    assert(decode_usb_pen_report(0x10,usb,64,batch)==1 && batch[0].pressure==4095);
+    assert(decode_usb_pen_report(0x10,usb+1,63,batch)==1 && batch[0].buttons==3);
+    assert(decode_usb_pen_report(0x10,usb,10,batch)==1);
+    assert(decode_usb_pen_report(0x10,usb+1,9,batch)==1);
+    assert(!decode_usb_pen_report(0x11,usb,sizeof usb,batch));
+    assert(!decode_usb_pen_report(0x81,usb,sizeof usb,batch));
+    assert(!decode_usb_pen_report(0x10,usb,8,batch));
+    assert(!decode_usb_pen_report(0x10,NULL,sizeof usb,batch));
+    assert(!decode_usb_pen_report(0x10,usb,sizeof usb,NULL));
+    usb[4]=1;
+    assert(!decode_usb_pen_report(0x10,usb,sizeof usb,batch));
+    usb[4]=0; usb[7]=1;
+    assert(!decode_usb_pen_report(0x10,usb,sizeof usb,batch));
+    usb[7]=0; usb[9]=0x10;
+    assert(!decode_usb_pen_report(0x10,usb,sizeof usb,batch));
+    usb[9]=0; usb[8]=0; usb[1]=0x20;
+    assert(decode_usb_pen_report(0x10,usb,sizeof usb,batch)==1 &&
+           batch[0].near && batch[0].pressure==0 && batch[0].buttons==0);
+    usb[1]=0x10; usb[8]=0xff;
+    assert(decode_usb_pen_report(0x10,usb+1,191,batch)==1 &&
+           !batch[0].near && batch[0].pressure==0 && batch[0].buttons==0);
+    assert(pen_usb_product(0x0376) && pen_usb_product(0x03c5) &&
+           !pen_usb_product(0x0377) && !pen_usb_product(0x0378));
+    assert(pen_switch_source(false,false,false) && pen_switch_source(false,true,false));
+    assert(pen_switch_source(true,false,true) && !pen_switch_source(true,true,false));
+    assert(!pen_switch_source(true,true,true) && !pen_switch_source(true,false,false));
     // Battery is independent of valid pen frames, with or without a report ID.
     PenBattery battery;
     uint8_t power[46]={0x81}; power[45]=78;
