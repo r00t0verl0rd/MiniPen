@@ -1,0 +1,25 @@
+name: macOS build and input tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: minipen-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build signed application and test portable core
+        run: bash build.sh
+      - name: Dedicated input thread and timer regression
+        run: MiniPen.app/Contents/MacOS/MiniPen --test-input
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniPen-macOS
+          path: MiniPen.app

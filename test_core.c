@@ -255,5 +255,13 @@ int main(void) {
     assert(pen_mouse_action(3,PenActionRight,PenActionMiddle,PenActionMiddle)==PenActionMiddle);
     assert(pen_mouse_action(3,PenActionLeft,PenActionMiddle,PenActionLeft)==PenActionLeft);
     assert(pen_mouse_action(0,PenActionRight,PenActionMiddle,PenActionRight)==PenActionNone);
+    assert(pen_adaptive_steps(8,0,0)==8);
+    assert(pen_adaptive_steps(8,2,.003)==2);
+    assert(pen_adaptive_steps(8,4,.001)==1);
+    assert(pen_adaptive_steps(8,0,.009)==1);
+    assert(pen_drain_budget(6,.001)==6);
+    assert(pen_drain_budget(2,.007)==2);
+    assert(pen_drain_budget(3,.002)==2);
+    assert(pen_drain_budget(1,.001)==1);
     puts("Core tests passed"); return 0;
 }

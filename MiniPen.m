@@ -3,6 +3,9 @@
 #import <IOKit/hid/IOHIDManager.h>
 #import "PenCore.h"
 #include <time.h>
+#include <os/lock.h>
+#include <dispatch/dispatch.h>
+#include <string.h>
 
 static inline double monotonicSeconds(void) {
     struct timespec now={0};
@@ -246,110 +249,203 @@ static CGDirectDisplayID screenID(NSScreen *s) {
 }
 @end
 
-@interface MiniPen : NSObject <NSApplicationDelegate,NSWindowDelegate,NSPopoverDelegate> {
+// The input engine owns HID, all gesture state and event delivery on one
+// high-priority thread. AppKit only reads a compact snapshot and sends settings.
+typedef struct {
+    BOOL permissionPost,nativePressure,aspect,rotate,directDelivery,sessionDelivery;
+    unsigned threshold,curve;
+    double pressureAnchors[3],smoothing,doubleClickInterval;
+    PenAction buttonOne,buttonTwo;
+    CGRect targetBounds;
+} PenInputConfig;
+typedef struct { CFIndex length; int first,b44,b45; BOOL valid; } PenBatteryReport;
+typedef struct {
+    BOOL attached,pressed,batteryKnown,batteryFromSystem;
+    unsigned pressure,sideBits;
+    unsigned long packetCount,sampleCount,sentCount,overflowCount,catchupCount;
+    double lastPacket,reportTime,maxReportTime,maxQueueDelay;
+    int32_t hidFailure;
+    PenBattery battery;
+    PenBatteryReport batteryReports[2];
+    uint32_t lastHIDReportID;
+    CFIndex lastHIDReportLength;
+} PenInputSnapshot;
+static NSTimer *inputTimer(id target, SEL action,double interval,double tolerance) {
+    NSTimer *timer=[NSTimer timerWithTimeInterval:interval target:target selector:action userInfo:nil repeats:YES];
+    timer.tolerance=tolerance;
+    [NSRunLoop.currentRunLoop addTimer:timer forMode:NSDefaultRunLoopMode];
+    return timer;
+}
+@interface PenInputEngine : NSObject {
     IOHIDManagerRef manager;
     CGEventSourceRef eventSource;
-    BOOL attached, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure, inProximity;
-    unsigned threshold, strokeHold, pressure, curve, sideBits;
-    double pressureAnchors[3], pressureTable[PEN_PRESSURE_MAX+1];
-    PenAction buttonOne, buttonTwo, heldMouse;
-    BOOL suppressTip, sideArmed;
+    NSThread *thread;
+    CFRunLoopRef loop;
+    dispatch_semaphore_t ready,finished;
+    os_unfair_lock snapshotLock;
+    PenInputSnapshot snapshot;
+    BOOL attached,pressed,aspect,rotate,permissionPost,nativePressure,inProximity;
+    unsigned threshold,strokeHold,pressure,curve,sideBits;
+    double pressureAnchors[3],pressureTable[PEN_PRESSURE_MAX+1],doubleClickInterval;
+    PenAction buttonOne,buttonTwo,heldMouse;
+    BOOL suppressTip,sideArmed;
     CGPoint sidePoint;
-    NSPopUpButton *buttonOneMenu, *buttonTwoMenu;
-    NSTextField *buttonStatus;
-    unsigned long packetCount, sampleCount, sentCount, overflowCount;
+    unsigned long packetCount,sampleCount,sentCount,overflowCount,catchupCount;
     PenQueue motionQueue;
-    NSTimer *motionTimer;
-    PenTestView *testView;
-    NSTextField *deliveryLabel;
-    unsigned long diagnosticSent, diagnosticOverflow;
-    NSUInteger diagnosticReceived;
-    double diagnosticTime;
-    unsigned long diagnosticPackets, diagnosticSamples;
+    NSTimer *motionTimer,*watchdogTimer;
     CGPoint lastPoint;
     PenSmoother smoother;
     PenMapping mapping;
-    double screenWidth, screenHeight, curvatureX, curvatureY;
+    double screenWidth,screenHeight,curvatureX,curvatureY;
     BOOL targetValid;
     PenSample hoverSample;
-    BOOL hoverValid, directDelivery, sessionDelivery;
-    int64_t strokeNumber, clickCount;
+    BOOL hoverValid,directDelivery,sessionDelivery;
+    int64_t strokeNumber,clickCount;
     CFTimeInterval previousClickTime;
-    CGPoint previousClickPoint, postedPoint;
+    CGPoint previousClickPoint,postedPoint;
     BOOL postedPointValid;
     CGEventTimestamp postedTimestamp;
-    double smoothing;
-    double lastPacket, reportTime, lastMeterUpdate;
-    NSString *selected;
+    double smoothing,lastPacket,reportTime,queueSince,maxReportTime,maxQueueDelay;
     CGRect targetBounds;
-    NSString *hidError;
-    NSWindow *window;
-    NSPopUpButton *screens, *curveMenu;
-    NSSwitch *aspectBox, *rotateBox, *nativeBox;
-    NSMenuItem *directItem, *sessionItem;
-    NSSegmentedControl *profileControl;
-    NSPopover *diagnosticPopover, *curvePopover;
-    NSButton *curveButton;
-    NSSlider *curveSliders[3];
-    NSTextField *curveValues[3];
-    NSButton *moreButton;
-    NSSlider *tipSlider, *smoothSlider;
-    NSStepper *tipStepper;
-    NSTextField *tipHint, *livePressureLabel;
-    PenPressureMeter *livePressureBar, *previewBar;
-    PenCurveView *curveGraph;
-    NSTextField *previewLabel;
-    double previewTable[PEN_PRESSURE_MAX+1], meterTime;
-    NSTimer *meterTimer;
-    NSString *meterState;
-    NSTextField *smoothValue, *diagnosticLabel;
-    NSTextField *tipValue, *statusLabel, *permissionLabel, *pressureLabel;
-    PenPressureMeter *pressureBar;
-    NSStatusItem *statusItem;
-    NSMenuItem *batteryItem;
-    PenBatteryView *batteryView;
+    int32_t hidFailure;
     PenBattery battery;
-    BOOL batteryKnown, batteryFromSystem;
+    BOOL batteryKnown,batteryFromSystem;
     IOHIDDeviceRef batteryDevice;
-    NSTextField *batteryDiag[2], *batterySourceLabel;
-    struct { CFIndex length; int first, b44, b45; BOOL valid; } batteryReports[2];
+    PenBatteryReport batteryReports[2];
     uint32_t lastHIDReportID;
     CFIndex lastHIDReportLength;
-    NSTimer *permissionTimer, *watchdogTimer, *uiTimer;
-    NSString *shownState;
 }
+- (void)start;
+- (void)shutdown;
+- (BOOL)selfTest;
+- (void)configure:(PenInputConfig)config;
+- (void)reconnect;
+- (void)poll;
+- (PenInputSnapshot)snapshot;
 - (void)receive:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len;
 - (void)processPen:(Pen)p;
-- (void)syncProfile;
-- (void)updateDiagnostics;
-- (void)updateMapping;
-- (void)updatePressureMeter;
-- (void)syncCurveEditor;
-- (void)rebuildCurvePreview;
-- (void)stopMeter;
-- (void)changePressure:(id)sender;
-- (void)syncTip;
-- (void)updateTipLabels;
-- (CGPoint)pointForSample:(PenSample)sample;
 - (void)deviceAttached:(IOHIDDeviceRef)device;
 - (void)deviceRemoved;
+- (void)publishSnapshot;
+- (void)startHID;
+- (void)stopHID;
+- (void)releasePen;
+- (void)flushMotion;
+- (void)readSystemBattery;
 @end
-
 static void matchCallback(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef dev) {
     (void)sender;
-    if (result==kIOReturnSuccess) [(__bridge MiniPen *)ctx deviceAttached:dev];
+    if (result==kIOReturnSuccess) [(__bridge PenInputEngine *)ctx deviceAttached:dev];
 }
 static void removeCallback(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef dev) {
-    (void)result; (void)sender; (void)dev; [(__bridge MiniPen *)ctx deviceRemoved];
+    (void)result; (void)sender; (void)dev; [(__bridge PenInputEngine *)ctx deviceRemoved];
 }
 static void reportCallback(void *ctx, IOReturn result, void *sender, IOHIDReportType type, uint32_t rid, uint8_t *bytes, CFIndex len) {
     (void)sender; (void)type;
-    if (result==kIOReturnSuccess && len>0) [(__bridge MiniPen *)ctx receive:rid bytes:bytes length:len];
+    if (result==kIOReturnSuccess && len>0) [(__bridge PenInputEngine *)ctx receive:rid bytes:bytes length:len];
 }
-
-@implementation MiniPen
-/* A stable synthetic tablet ID, shared by proximity and point events. */
+@implementation PenInputEngine
 static const int64_t PenDeviceID=0x377056a;
+- (instancetype)init {
+    if ((self=[super init])) { snapshotLock=(os_unfair_lock)OS_UNFAIR_LOCK_INIT; ready=dispatch_semaphore_create(0); finished=dispatch_semaphore_create(0); }
+    return self;
+}
+- (void)start {
+    if (thread) return;
+    thread=[[NSThread alloc] initWithTarget:self selector:@selector(runInput:) object:nil];
+    thread.name=@"MiniPen.HID"; thread.qualityOfService=NSQualityOfServiceUserInteractive;
+    [thread start];
+    dispatch_semaphore_wait(ready,DISPATCH_TIME_FOREVER);
+}
+- (void)runInput:(id)unused {
+    (void)unused;
+    @autoreleasepool {
+        loop=CFRunLoopGetCurrent(); CFRetain(loop);
+        NSMachPort *port=[NSMachPort port];
+        [NSRunLoop.currentRunLoop addPort:port forMode:NSDefaultRunLoopMode];
+        eventSource=CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+        dispatch_semaphore_signal(ready);
+        while (!NSThread.currentThread.cancelled) {
+            @autoreleasepool { CFRunLoopRunInMode(kCFRunLoopDefaultMode,60,false); }
+        }
+        [self stopHID];
+        if (eventSource) { CFRelease(eventSource); eventSource=NULL; }
+        [NSRunLoop.currentRunLoop removePort:port forMode:NSDefaultRunLoopMode];
+        dispatch_semaphore_signal(finished);
+    }
+}
+- (void)submit:(dispatch_block_t)block {
+    if (!loop) return;
+    CFRunLoopPerformBlock(loop,kCFRunLoopDefaultMode,block);
+    CFRunLoopWakeUp(loop);
+}
+- (void)shutdown {
+    if (!loop) return;
+    [self submit:^{ [self stopHID]; [NSThread.currentThread cancel]; CFRunLoopStop(CFRunLoopGetCurrent()); }];
+    dispatch_semaphore_wait(finished,DISPATCH_TIME_FOREVER);
+    CFRelease(loop); loop=NULL; thread=nil;
+}
+- (BOOL)selfTest {
+    dispatch_semaphore_t done=dispatch_semaphore_create(0);
+    __block BOOL ok=NO;
+    [self submit:^{
+        if (NSThread.isMainThread) { dispatch_semaphore_signal(done); return; }
+        // Exercise the real decoder and worker timer without injecting input.
+        uint8_t bytes[8]={0xe0,10,0,20,0,100,0,0};
+        [self receive:0x81 bytes:bytes length:sizeof(bytes)];
+        NSTimer *timer=[NSTimer timerWithTimeInterval:.002 repeats:NO block:^(NSTimer *unused) {
+            (void)unused;
+            PenInputSnapshot value=[self snapshot];
+            ok=value.packetCount==1 && value.sampleCount==1 && value.pressure==100 && !value.pressed;
+            dispatch_semaphore_signal(done);
+        }];
+        [NSRunLoop.currentRunLoop addTimer:timer forMode:NSDefaultRunLoopMode];
+    }];
+    return dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC))==0 && ok;
+}
+- (void)configure:(PenInputConfig)config {
+    [self submit:^{
+        BOOL reset=permissionPost!=config.permissionPost || nativePressure!=config.nativePressure ||
+            curve!=config.curve || memcmp(pressureAnchors,config.pressureAnchors,sizeof(pressureAnchors)) ||
+            buttonOne!=config.buttonOne || buttonTwo!=config.buttonTwo ||
+            aspect!=config.aspect || rotate!=config.rotate || sessionDelivery!=config.sessionDelivery ||
+            !CGRectEqualToRect(targetBounds,config.targetBounds);
+        if (reset) [self releasePen];
+        else if (directDelivery!=config.directDelivery) [self flushMotion];
+        permissionPost=config.permissionPost; nativePressure=config.nativePressure; curve=config.curve;
+        memcpy(pressureAnchors,config.pressureAnchors,sizeof(pressureAnchors));
+        if (reset) pen_pressure_table(pressureTable,curve,pressureAnchors);
+        threshold=config.threshold; smoothing=config.smoothing; doubleClickInterval=config.doubleClickInterval;
+        buttonOne=config.buttonOne; buttonTwo=config.buttonTwo; aspect=config.aspect; rotate=config.rotate;
+        directDelivery=config.directDelivery; sessionDelivery=config.sessionDelivery; targetBounds=config.targetBounds;
+        targetValid=!CGRectIsEmpty(targetBounds);
+        screenWidth=targetBounds.size.width-1; screenHeight=targetBounds.size.height-1;
+        mapping=pen_mapping(targetBounds.size.width,targetBounds.size.height,aspect,rotate);
+        curvatureX=mapping.sx*screenWidth; curvatureY=mapping.sy*screenHeight;
+        [self publishSnapshot];
+    }];
+}
+- (void)reconnect { [self submit:^{ [self startHID]; }]; }
+- (void)poll { [self submit:^{
+    if (pressure && !lastPacket && monotonicSeconds()-reportTime>.6) pressure=0;
+    [self readSystemBattery]; [self publishSnapshot];
+}]; }
+- (void)publishSnapshot {
+    PenInputSnapshot next={0};
+    next.attached=attached; next.pressed=pressed; next.pressure=pressure; next.sideBits=sideBits;
+    next.packetCount=packetCount; next.sampleCount=sampleCount; next.sentCount=sentCount;
+    next.overflowCount=overflowCount; next.catchupCount=catchupCount;
+    next.lastPacket=lastPacket; next.reportTime=reportTime; next.hidFailure=hidFailure;
+    next.maxReportTime=maxReportTime; next.maxQueueDelay=maxQueueDelay;
+    next.battery=battery; next.batteryKnown=batteryKnown; next.batteryFromSystem=batteryFromSystem;
+    memcpy(next.batteryReports,batteryReports,sizeof(batteryReports));
+    next.lastHIDReportID=lastHIDReportID; next.lastHIDReportLength=lastHIDReportLength;
+    os_unfair_lock_lock(&snapshotLock); snapshot=next; os_unfair_lock_unlock(&snapshotLock);
+}
+- (PenInputSnapshot)snapshot {
+    os_unfair_lock_lock(&snapshotLock); PenInputSnapshot result=snapshot; os_unfair_lock_unlock(&snapshotLock);
+    return result;
+}
 - (void)proximity:(BOOL)enter point:(CGPoint)point {
     if (!nativePressure || inProximity==enter) return;
     CGEventRef e=CGEventCreate(eventSource);
@@ -373,7 +469,7 @@ static const int64_t PenDeviceID=0x377056a;
     if (type==kCGEventLeftMouseDown) {
         strokeNumber=(strokeNumber>=INT32_MAX)?1:strokeNumber+1;
         double now=monotonicSeconds();
-        if (previousClickTime>0 && now-previousClickTime<=NSEvent.doubleClickInterval &&
+        if (previousClickTime>0 && now-previousClickTime<=doubleClickInterval &&
             fabs(point.x-previousClickPoint.x)<=3 && fabs(point.y-previousClickPoint.y)<=3)
             clickCount=MIN(3,clickCount+1);
         else clickCount=1;
@@ -408,12 +504,20 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (void)postNextMotion {
     PenMotion p;
-    if (pen_queue_pop(&motionQueue,&p))
+    if (pen_queue_pop(&motionQueue,&p)) {
+        double now=monotonicSeconds();
+        if (queueSince>0) maxQueueDelay=fmax(maxQueueDelay,now-queueSince);
         [self postEvent:kCGEventLeftMouseDragged point:CGPointMake(p.point.x,p.point.y) sample:p.sample];
+        if (!motionQueue.count) queueSince=0;
+    }
 }
 - (void)drainMotion:(NSTimer *)sender {
-    (void)sender; [self postNextMotion];
-    if (!motionQueue.count) { [motionTimer invalidate]; motionTimer=nil; }
+    (void)sender;
+    double now=monotonicSeconds();
+    unsigned budget=pen_drain_budget(motionQueue.count,queueSince>0?now-queueSince:0);
+    while (budget-- && motionQueue.count) [self postNextMotion];
+    if (!motionQueue.count) { [motionTimer invalidate]; motionTimer=nil; queueSince=0; }
+    [self publishSnapshot];
 }
 - (void)flushMotion {
     if (!motionTimer && !motionQueue.count) return;
@@ -429,10 +533,15 @@ static const int64_t PenDeviceID=0x377056a;
     // run-loop turns, but cap the backlog and never lose/reorder a point.
     if (!motionTimer) {
         [self postEvent:type point:point sample:sample];
-        motionTimer=repeatTimer(self,@selector(drainMotion:),.003,0);
+        motionTimer=inputTimer(self,@selector(drainMotion:),.002,0);
         return;
     }
+    if (motionQueue.count && queueSince>0 && monotonicSeconds()-queueSince>.008) {
+        ++catchupCount; [self flushMotion];
+        [self postEvent:type point:point sample:sample]; return;
+    }
     PenMotion motion={sample,{point.x,point.y}};
+    if (!motionQueue.count) queueSince=monotonicSeconds();
     if (!pen_queue_push(&motionQueue,motion)) {
         ++overflowCount; [self postNextMotion];
         (void)pen_queue_push(&motionQueue,motion);
@@ -452,6 +561,7 @@ static const int64_t PenDeviceID=0x377056a;
     PenPoint b={seg.control.x*sx,seg.control.y*sy};
     PenPoint c={seg.end.x*sx,seg.end.y*sy};
     unsigned steps=pen_segment_steps(a,b,c,seg,nativePressure,smoother.strength);
+    steps=pen_adaptive_steps(steps,motionQueue.count,queueSince>0?monotonicSeconds()-queueSince:0);
     double inv=1.0/steps;
     for (unsigned i=1;i<=steps;i++) {
         PenSample sample=i==steps?seg.end:pen_segment_at(seg,i*inv);
@@ -499,26 +609,13 @@ static const int64_t PenDeviceID=0x377056a;
     // Do not retrigger a held physical switch after a reset/reconfiguration.
     sideArmed=NO;
     [self proximity:NO point:lastPoint];
-    postedPointValid=NO;
-}
-- (void)refreshBattery {
-    NSString *description=@"Заряд планшета: нет данных";
-    if (batteryKnown)
-        description=[NSString stringWithFormat:@"Заряд планшета: %u%%%@",(unsigned)battery.percent,
-            batteryFromSystem?@" · macOS (статус зарядки неизвестен)":battery.charging?@" · зарядка":@""];
-    [batteryView showBattery:battery known:batteryKnown];
-    if (![batteryView.toolTip isEqualToString:description]) {
-        batteryView.toolTip=description;
-        [batteryView setAccessibilityLabel:description];
-    }
-    if (![batteryItem.title isEqualToString:description]) batteryItem.title=description;
+    postedPointValid=NO; queueSince=0;
 }
 - (void)resetBattery {
     if (batteryDevice) { CFRelease(batteryDevice); batteryDevice=NULL; }
     for (unsigned i=0;i<2;i++) batteryReports[i].length=0;
     lastHIDReportLength=0;
-    if (!batteryKnown) return;
-    batteryKnown=NO; batteryFromSystem=NO; [self refreshBattery];
+    batteryKnown=NO; batteryFromSystem=NO; [self publishSnapshot];
 }
 - (void)readSystemBattery {
     if (!batteryDevice || (batteryKnown && !batteryFromSystem)) return;
@@ -529,20 +626,20 @@ static const int64_t PenDeviceID=0x377056a;
     if (!value || CFGetTypeID(value)!=CFNumberGetTypeID() ||
         !CFNumberGetValue((CFNumberRef)value,kCFNumberIntType,&percent) || percent<0 || percent>100) {
         if (batteryKnown && batteryFromSystem) {
-            batteryKnown=NO; batteryFromSystem=NO; [self refreshBattery];
+            batteryKnown=NO; batteryFromSystem=NO; [self publishSnapshot];
         }
         return;
     }
     if (!batteryKnown || battery.percent!=(unsigned)percent) {
         battery=(PenBattery){(uint8_t)percent,false}; batteryKnown=YES; batteryFromSystem=YES;
-        [self refreshBattery];
+        [self publishSnapshot];
     }
 }
 - (void)deviceAttached:(IOHIDDeviceRef)device {
     if (!batteryDevice && device) { batteryDevice=device; CFRetain(batteryDevice); }
-    attached=YES; hidError=nil; [self readSystemBattery]; [self refreshStatus];
+    attached=YES; hidFailure=0; [self readSystemBattery]; [self publishSnapshot];
 }
-- (void)deviceRemoved { attached=NO; pressure=0; [self resetBattery]; [self releasePen]; [self refreshStatus]; }
+- (void)deviceRemoved { attached=NO; pressure=0; [self resetBattery]; [self releasePen]; [self publishSnapshot]; }
 - (void)receive:(uint32_t)rid bytes:(uint8_t *)bytes length:(CFIndex)len {
     PenBattery reading;
     BOOL valid=len>0 && decode_pen_battery(rid,bytes,(size_t)len,&reading);
@@ -555,24 +652,19 @@ static const int64_t PenDeviceID=0x377056a;
         batteryReports[i].valid=valid;
     }
     if (valid && (!batteryKnown || batteryFromSystem || battery.percent!=reading.percent || battery.charging!=reading.charging)) {
-        battery=reading; batteryKnown=YES; batteryFromSystem=NO; [self refreshBattery];
+        battery=reading; batteryKnown=YES; batteryFromSystem=NO; [self publishSnapshot];
     }
     Pen samples[PEN_REPORT_SAMPLES];
     size_t count=decode_pen_report(rid,bytes,(size_t)len,samples);
-    if (!count) return;
+    if (!count) { [self publishSnapshot]; return; }
+    double began=monotonicSeconds();
     ++packetCount; sampleCount+=count;
-    BOOL visible=window.isVisible && !window.isMiniaturized;
-    if ((permissionPost && targetValid) || visible) reportTime=monotonicSeconds();
-    BOOL wasActive=lastPacket!=0, wasPressed=pressed;
-    unsigned oldPressure=pressure;
-    for (size_t i=0;i<count;i++) [self processPen:samples[i]];
-    if (wasActive!=(lastPacket!=0)) {
-        if (visible) lastMeterUpdate=reportTime;
-        [self refreshStatus];
-    } else if (visible && (wasPressed!=pressed || (oldPressure!=0 && pressure==0) ||
-                           (!meterTimer && oldPressure!=pressure) || reportTime-lastMeterUpdate>=1.0/60.0)) {
-        lastMeterUpdate=reportTime; [self updatePressureMeter];
+    reportTime=began;
+    @autoreleasepool {
+        for (size_t i=0;i<count;i++) [self processPen:samples[i]];
     }
+    maxReportTime=fmax(maxReportTime,monotonicSeconds()-began);
+    [self publishSnapshot];
 }
 - (void)processPen:(Pen)p {
     attached=YES;
@@ -582,7 +674,7 @@ static const int64_t PenDeviceID=0x377056a;
         return;
     }
     lastPacket=reportTime;
-    if (!watchdogTimer) watchdogTimer=repeatTimer(self,@selector(watchdog:),.25,.025);
+    if (!watchdogTimer) watchdogTimer=inputTimer(self,@selector(watchdog:),.25,.025);
     PenSample sample={p.x,p.y,p.pressure};
     BOOL down=p.pressure >= (pressed?strokeHold:threshold);
     unsigned bits=p.buttons;
@@ -639,25 +731,158 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)stopHID {
     [self releasePen]; attached=NO; pressure=0; [self resetBattery];
     if (manager) {
-        IOHIDManagerUnscheduleFromRunLoop(manager,CFRunLoopGetMain(),kCFRunLoopCommonModes);
+        IOHIDManagerUnscheduleFromRunLoop(manager,CFRunLoopGetCurrent(),kCFRunLoopCommonModes);
         IOHIDManagerClose(manager,kIOHIDOptionsTypeNone); CFRelease(manager); manager=NULL;
     }
 }
 - (void)startHID {
-    [self stopHID]; hidError=nil;
+    [self stopHID]; hidFailure=0;
     manager=IOHIDManagerCreate(kCFAllocatorDefault,kIOHIDOptionsTypeNone);
-    if (!manager) { hidError=@"Не удалось создать HID-интерфейс"; [self refreshStatus]; return; }
+    if (!manager) { hidFailure=-1; [self publishSnapshot]; return; }
     NSDictionary *matching=@{@"VendorID":@0x056a,@"ProductID":@0x0377};
     IOHIDManagerSetDeviceMatching(manager,(__bridge CFDictionaryRef)matching);
     IOHIDManagerRegisterDeviceMatchingCallback(manager,matchCallback,(__bridge void *)self);
     IOHIDManagerRegisterDeviceRemovalCallback(manager,removeCallback,(__bridge void *)self);
     IOHIDManagerRegisterInputReportCallback(manager,reportCallback,(__bridge void *)self);
-    IOHIDManagerScheduleWithRunLoop(manager,CFRunLoopGetMain(),kCFRunLoopCommonModes);
+    IOHIDManagerScheduleWithRunLoop(manager,CFRunLoopGetCurrent(),kCFRunLoopCommonModes);
     IOReturn rc=IOHIDManagerOpen(manager,kIOHIDOptionsTypeNone);
     if (rc!=kIOReturnSuccess) {
-        hidError=[NSString stringWithFormat:@"HID: 0x%08x",(unsigned)rc]; [self stopHID];
+        hidFailure=(int32_t)rc; [self stopHID];
     }
-    [self refreshStatus];
+    [self publishSnapshot];
+}
+- (void)watchdog:(NSTimer *)sender {
+    (void)sender;
+    if (monotonicSeconds()-lastPacket>0.6) {
+        [self releasePen]; pressure=0; [self publishSnapshot];
+    }
+}
+@end
+
+@interface MiniPen : NSObject <NSApplicationDelegate,NSWindowDelegate,NSPopoverDelegate> {
+    PenInputEngine *input;
+    NSTimer *inputUITimer;
+    double maxReportTime,maxQueueDelay;
+    unsigned long catchupCount;
+    NSTextField *latencyLabel;
+    BOOL attached, pressed, aspect, rotate, permissionPost, permissionListen, nativePressure;
+    unsigned threshold, pressure, curve, sideBits;
+    double pressureAnchors[3], pressureTable[PEN_PRESSURE_MAX+1];
+    PenAction buttonOne, buttonTwo;
+    NSPopUpButton *buttonOneMenu, *buttonTwoMenu;
+    NSTextField *buttonStatus;
+    unsigned long packetCount, sampleCount, sentCount, overflowCount;
+    PenTestView *testView;
+    NSTextField *deliveryLabel;
+    unsigned long diagnosticSent, diagnosticOverflow;
+    NSUInteger diagnosticReceived;
+    double diagnosticTime;
+    unsigned long diagnosticPackets, diagnosticSamples;
+    BOOL directDelivery, sessionDelivery;
+    double smoothing;
+    double lastPacket;
+    NSString *selected;
+    CGRect targetBounds;
+    NSString *hidError;
+    NSWindow *window;
+    NSPopUpButton *screens, *curveMenu;
+    NSSwitch *aspectBox, *rotateBox, *nativeBox;
+    NSMenuItem *directItem, *sessionItem;
+    NSSegmentedControl *profileControl;
+    NSPopover *diagnosticPopover, *curvePopover;
+    NSButton *curveButton;
+    NSSlider *curveSliders[3];
+    NSTextField *curveValues[3];
+    NSButton *moreButton;
+    NSSlider *tipSlider, *smoothSlider;
+    NSStepper *tipStepper;
+    NSTextField *tipHint, *livePressureLabel;
+    PenPressureMeter *livePressureBar, *previewBar;
+    PenCurveView *curveGraph;
+    NSTextField *previewLabel;
+    double previewTable[PEN_PRESSURE_MAX+1], meterTime;
+    NSTimer *meterTimer;
+    NSString *meterState;
+    NSTextField *smoothValue, *diagnosticLabel;
+    NSTextField *tipValue, *statusLabel, *permissionLabel, *pressureLabel;
+    PenPressureMeter *pressureBar;
+    NSStatusItem *statusItem;
+    NSMenuItem *batteryItem;
+    PenBatteryView *batteryView;
+    PenBattery battery;
+    BOOL batteryKnown, batteryFromSystem;
+    NSTextField *batteryDiag[2], *batterySourceLabel;
+    struct { CFIndex length; int first, b44, b45; BOOL valid; } batteryReports[2];
+    uint32_t lastHIDReportID;
+    CFIndex lastHIDReportLength;
+    NSTimer *permissionTimer, *uiTimer;
+    NSString *shownState;
+}
+- (void)syncProfile;
+- (void)updateDiagnostics;
+- (void)updateMapping;
+- (void)updatePressureMeter;
+- (void)syncCurveEditor;
+- (void)rebuildCurvePreview;
+- (void)stopMeter;
+- (void)changePressure:(id)sender;
+- (void)syncTip;
+- (void)updateTipLabels;
+- (void)publishInputConfig;
+- (void)readInputSnapshot;
+@end
+
+@implementation MiniPen
+- (void)publishInputConfig {
+    if (!input) return;
+    PenInputConfig config={0};
+    config.permissionPost=permissionPost; config.nativePressure=nativePressure;
+    config.aspect=aspect; config.rotate=rotate; config.directDelivery=directDelivery; config.sessionDelivery=sessionDelivery;
+    config.threshold=threshold; config.curve=curve; config.smoothing=smoothing;
+    config.doubleClickInterval=NSEvent.doubleClickInterval;
+    memcpy(config.pressureAnchors,pressureAnchors,sizeof(pressureAnchors));
+    config.buttonOne=buttonOne; config.buttonTwo=buttonTwo; config.targetBounds=targetBounds;
+    [input configure:config];
+}
+- (void)readInputSnapshot {
+    if (!input) return;
+    PenInputSnapshot next=[input snapshot];
+    BOOL batteryChanged=batteryKnown!=next.batteryKnown || batteryFromSystem!=next.batteryFromSystem ||
+        battery.percent!=next.battery.percent || battery.charging!=next.battery.charging;
+    BOOL statusChanged=attached!=next.attached || (lastPacket!=0)!=(next.lastPacket!=0);
+    BOOL pressureChanged=pressure!=next.pressure || pressed!=next.pressed || sideBits!=next.sideBits;
+    attached=next.attached; pressed=next.pressed; pressure=next.pressure; sideBits=next.sideBits;
+    lastPacket=next.lastPacket;
+    packetCount=next.packetCount; sampleCount=next.sampleCount; sentCount=next.sentCount; overflowCount=next.overflowCount;
+    catchupCount=next.catchupCount; maxReportTime=next.maxReportTime; maxQueueDelay=next.maxQueueDelay;
+    NSString *error=next.hidFailure==-1?@"Не удалось создать HID-интерфейс":next.hidFailure?[NSString stringWithFormat:@"HID: 0x%08x",(unsigned)next.hidFailure]:nil;
+    if ((hidError!=nil)!=(error!=nil) || (error && ![hidError isEqualToString:error])) { hidError=error; statusChanged=YES; }
+    battery=next.battery; batteryKnown=next.batteryKnown; batteryFromSystem=next.batteryFromSystem;
+    memcpy(batteryReports,next.batteryReports,sizeof(batteryReports));
+    lastHIDReportID=next.lastHIDReportID; lastHIDReportLength=next.lastHIDReportLength;
+    if (batteryChanged) [self refreshBattery];
+    if (statusChanged || (pressureChanged && window.isVisible && !window.isMiniaturized)) [self refreshStatus];
+}
+- (void)inputUITick:(NSTimer *)timer {
+    (void)timer; [self readInputSnapshot];
+}
+- (void)startInputUITimer {
+    [inputUITimer invalidate];
+    BOOL visible=window.isVisible && !window.isMiniaturized;
+    inputUITimer=repeatTimer(self,@selector(inputUITick:),visible?1.0/60.0:.25,visible?.002:.05);
+}
+- (void)startHID { [self publishInputConfig]; [input reconnect]; }
+- (void)refreshBattery {
+    NSString *description=@"Заряд планшета: нет данных";
+    if (batteryKnown)
+        description=[NSString stringWithFormat:@"Заряд планшета: %u%%%@",(unsigned)battery.percent,
+            batteryFromSystem?@" · macOS (статус зарядки неизвестен)":battery.charging?@" · зарядка":@""];
+    [batteryView showBattery:battery known:batteryKnown];
+    if (![batteryView.toolTip isEqualToString:description]) {
+        batteryView.toolTip=description;
+        [batteryView setAccessibilityLabel:description];
+    }
+    if (![batteryItem.title isEqualToString:description]) batteryItem.title=description;
 }
 - (void)refreshStatus {
     NSString *state;
@@ -729,27 +954,16 @@ static const int64_t PenDeviceID=0x377056a;
     NSString *value=[NSString stringWithFormat:@"Курсор: %@  ·  Ввод: %@",permissionPost?@"разрешён":@"нет доступа",permissionListen?@"разрешён":@"проверьте доступ"];
     if (![permissionLabel.stringValue isEqualToString:value]) permissionLabel.stringValue=value;
 }
-- (void)watchdog:(NSTimer *)sender {
-    (void)sender;
-    if (monotonicSeconds()-lastPacket>0.6) {
-        [self releasePen]; pressure=0; [self refreshStatus];
-    }
-}
 - (void)poll:(NSTimer *)sender {
     (void)sender;
     BOOL oldListen=permissionListen, oldPost=permissionPost;
     permissionPost=CGPreflightPostEventAccess(); permissionListen=CGPreflightListenEventAccess();
-    if (oldPost && !permissionPost) [self releasePen];
-    if (oldListen!=permissionListen || oldPost!=permissionPost) [self refreshPermissionLabel];
-    // Expire the raw reading when there is no active input.
-    if (pressure && !lastPacket && monotonicSeconds()-reportTime>.6) pressure=0;
-    if (!oldListen && permissionListen && !attached) {
-        // startHID resets the battery, reads it on attachment and refreshes status.
-        [self startHID];
-    } else {
-        [self readSystemBattery];
-        [self refreshStatus];
+    if (oldListen!=permissionListen || oldPost!=permissionPost) {
+        [self publishInputConfig]; [self refreshPermissionLabel];
     }
+    if (!oldListen && permissionListen && !attached) [self startHID];
+    else [input poll];
+    [self readInputSnapshot]; [self refreshStatus];
     if (!uiTimer && window.isVisible) [self updateDiagnostics];
 }
 - (void)updateUI:(NSTimer *)sender {
@@ -761,6 +975,8 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (void)updateDiagnostics {
     if (diagnosticPopover.shown) {
+        NSString *latency=[NSString stringWithFormat:@"Макс. обработка %.2f мс · очередь %.2f мс · догон: %lu",maxReportTime*1000,maxQueueDelay*1000,catchupCount];
+        if (![latencyLabel.stringValue isEqualToString:latency]) latencyLabel.stringValue=latency;
         for (unsigned i=0;i<2;i++) {
             NSString *line;
             if (!batteryReports[i].length) line=[NSString stringWithFormat:@"0x%02X: нет отчётов",0x80+i];
@@ -790,15 +1006,11 @@ static const int64_t PenDeviceID=0x377056a;
     }
 }
 - (void)resolveTarget {
-    [self releasePen];
     targetBounds=CGDisplayBounds((CGDirectDisplayID)screens.selectedItem.tag);
     [self updateMapping];
 }
 - (void)updateMapping {
-    targetValid=!CGRectIsEmpty(targetBounds);
-    screenWidth=targetBounds.size.width-1; screenHeight=targetBounds.size.height-1;
-    mapping=pen_mapping(targetBounds.size.width,targetBounds.size.height,aspect,rotate);
-    curvatureX=mapping.sx*screenWidth; curvatureY=mapping.sy*screenHeight;
+    [self publishInputConfig];
 }
 - (void)refreshScreens {
     [screens removeAllItems];
@@ -856,7 +1068,7 @@ static const int64_t PenDeviceID=0x377056a;
     [self refreshStatus];
 }
 - (void)changeScreen:(id)sender { (void)sender; selected=screens.selectedItem.representedObject ?: MainScreenKey; [self resolveTarget]; [NSUserDefaults.standardUserDefaults setObject:selected forKey:@"Screen"]; }
-- (void)changeMapping:(id)sender { (void)sender; [self releasePen]; aspect=aspectBox.state==NSControlStateValueOn; rotate=rotateBox.state==NSControlStateValueOn; [self updateMapping]; NSUserDefaults *d=NSUserDefaults.standardUserDefaults; [d setBool:aspect forKey:@"Aspect"]; [d setBool:rotate forKey:@"Rotate"]; }
+- (void)changeMapping:(id)sender { (void)sender; aspect=aspectBox.state==NSControlStateValueOn; rotate=rotateBox.state==NSControlStateValueOn; [self updateMapping]; NSUserDefaults *d=NSUserDefaults.standardUserDefaults; [d setBool:aspect forKey:@"Aspect"]; [d setBool:rotate forKey:@"Rotate"]; }
 - (void)syncTip {
     tipSlider.doubleValue=pen_tip_to_slider(threshold);
     [self updateTipLabels];
@@ -869,32 +1081,33 @@ static const int64_t PenDeviceID=0x377056a;
 - (void)changeTip:(id)sender {
     unsigned value=sender==tipStepper?(unsigned)tipStepper.integerValue:pen_tip_from_slider(tipSlider.doubleValue);
     if (threshold==value) return;
-    threshold=value;
+    threshold=value; [self publishInputConfig];
     // Do not snap the thumb while it is being dragged along the cubic scale.
     if (sender==tipSlider) [self updateTipLabels]; else [self syncTip];
     [self updatePressureMeter];
     [NSUserDefaults.standardUserDefaults setInteger:threshold forKey:@"Threshold"];
 }
 - (void)changeButtons:(id)sender {
-    (void)sender; [self releasePen];
+    (void)sender; 
     buttonOne=pen_action_from_pref(buttonOneMenu.selectedItem.tag);
     buttonTwo=pen_action_from_pref(buttonTwoMenu.selectedItem.tag);
+    [self publishInputConfig];
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     [d setInteger:buttonOne forKey:@"PenButton1"]; [d setInteger:buttonTwo forKey:@"PenButton2"];
     [self refreshStatus];
 }
 - (void)changeSession:(id)sender {
-    (void)sender; [self releasePen]; sessionDelivery=!sessionDelivery; sessionItem.state=sessionDelivery;
+    (void)sender; sessionDelivery=!sessionDelivery; sessionItem.state=sessionDelivery; [self publishInputConfig];
     [NSUserDefaults.standardUserDefaults setBool:sessionDelivery forKey:@"SessionDelivery"]; [self refreshStatus];
 }
 - (void)changeDelivery:(id)sender {
-    (void)sender; [self flushMotion]; directDelivery=!directDelivery; directItem.state=directDelivery;
+    (void)sender; directDelivery=!directDelivery; directItem.state=directDelivery; [self publishInputConfig];
     [NSUserDefaults.standardUserDefaults setBool:directDelivery forKey:@"DirectDelivery"];
 }
 - (void)changeSmoothing:(id)sender {
     (void)sender;
     double value=clamp01(smoothSlider.doubleValue/100); if (smoothing==value) return;
-    smoothing=value; smoothValue.stringValue=[NSString stringWithFormat:@"%.0f%%",smoothing*100];
+    smoothing=value; [self publishInputConfig]; smoothValue.stringValue=[NSString stringWithFormat:@"%.0f%%",smoothing*100];
     [self syncProfile];
     [NSUserDefaults.standardUserDefaults setDouble:smoothing forKey:@"Smoothing"];
 }
@@ -903,11 +1116,10 @@ static const int64_t PenDeviceID=0x377056a;
     BOOL nextNative=nativeBox.state==NSControlStateValueOn;
     unsigned nextCurve=(unsigned)MAX(0,curveMenu.indexOfSelectedItem);
     if (nativePressure==nextNative && curve==nextCurve) return;
-    [self releasePen];
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     if (nativePressure!=nextNative) { nativePressure=nextNative; [d setBool:nativePressure forKey:@"NativePressure"]; }
     if (curve!=nextCurve) { curve=nextCurve; pen_pressure_table(pressureTable,curve,pressureAnchors); [d setInteger:curve forKey:@"Curve"]; }
-    curveMenu.enabled=nativePressure; [self refreshStatus];
+    curveMenu.enabled=nativePressure; [self publishInputConfig]; [self refreshStatus];
 }
 - (void)rebuildCurvePreview {
     double anchors[3];
@@ -947,18 +1159,18 @@ static const int64_t PenDeviceID=0x377056a;
     [self syncCurveEditor];
 }
 - (void)applyCurve:(id)sender {
-    (void)sender; [self releasePen];
+    (void)sender; 
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     for (unsigned i=0;i<3;i++) {
         pressureAnchors[i]=curveSliders[i].doubleValue/100.0;
         [d setDouble:curveSliders[i].doubleValue forKey:PressureKeys[i]];
     }
     curve=PEN_CURVE_CUSTOM; [d setInteger:curve forKey:@"Curve"];
-    pen_pressure_table(pressureTable,curve,pressureAnchors); [curveMenu selectItemAtIndex:curve];
+    pen_pressure_table(pressureTable,curve,pressureAnchors); [curveMenu selectItemAtIndex:curve]; [self publishInputConfig];
     [curvePopover close]; [self refreshStatus];
 }
 - (void)reset:(id)sender {
-    (void)sender; [curvePopover close]; [self releasePen];
+    (void)sender; [curvePopover close]; 
     NSUserDefaults *d=NSUserDefaults.standardUserDefaults;
     NSDictionary *defaults=defaultPrefs();
     for (NSString *key in defaults) [d setObject:defaults[key] forKey:key];
@@ -1196,9 +1408,10 @@ static const int64_t PenDeviceID=0x377056a;
     aspectBox=[self toggle:@"Сохранять пропорции" frame:NSMakeRect(inset,40,rightInner,24) action:@selector(changeMapping:) parent:display];
     rotateBox=[self toggle:@"Поворот на 180°" frame:NSMakeRect(inset,12,rightInner,24) action:@selector(changeMapping:) parent:display];
 
-    diagnosticPopover=[self popoverWidth:466 height:204]; diagnosticPopover.delegate=self;
+    diagnosticPopover=[self popoverWidth:466 height:226]; diagnosticPopover.delegate=self;
     NSView *dv=diagnosticPopover.contentViewController.view;
-    NSTextField *dt=[self label:@"Диагностика" frame:NSMakeRect(12,178,442,20) parent:dv]; dt.font=[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+    latencyLabel=[self label:@"Обработка: —" frame:NSMakeRect(12,178,442,17) parent:dv];
+    NSTextField *dt=[self label:@"Диагностика" frame:NSMakeRect(12,200,442,20) parent:dv]; dt.font=[NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
     diagnosticLabel=[self label:@"HID: —" frame:NSMakeRect(12,157,442,17) parent:dv];
     deliveryLabel=[self label:@"События: —" frame:NSMakeRect(12,138,442,17) parent:dv];
     buttonStatus=[self label:@"Кнопки: 1 ○    2 ○" frame:NSMakeRect(12,119,442,17) parent:dv];
@@ -1208,7 +1421,7 @@ static const int64_t PenDeviceID=0x377056a;
     batterySourceLabel=[self label:@"Батарея: нет данных" frame:NSMakeRect(12,48,442,17) parent:dv];
     batteryDiag[0]=[self label:@"0x80: нет отчётов" frame:NSMakeRect(12,29,442,17) parent:dv];
     batteryDiag[1]=[self label:@"0x81: нет отчётов" frame:NSMakeRect(12,10,442,17) parent:dv];
-    for (NSTextField *l in @[diagnosticLabel,deliveryLabel,buttonStatus,pressureLabel,permissionLabel,batterySourceLabel,batteryDiag[0],batteryDiag[1]]) { l.font=[NSFont systemFontOfSize:11]; l.textColor=NSColor.secondaryLabelColor; }
+    for (NSTextField *l in @[latencyLabel,diagnosticLabel,deliveryLabel,buttonStatus,pressureLabel,permissionLabel,batterySourceLabel,batteryDiag[0],batteryDiag[1]]) { l.font=[NSFont systemFontOfSize:11]; l.textColor=NSColor.secondaryLabelColor; }
 
     [scroll.contentView scrollToPoint:NSMakePoint(0,MAX(0.0,documentHeight-scroll.contentView.bounds.size.height))];
     [scroll reflectScrolledClipView:scroll.contentView]; [window center];
@@ -1225,7 +1438,7 @@ static const int64_t PenDeviceID=0x377056a;
         [NSApp activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
     }
-    [window makeKeyAndOrderFront:nil];
+    [window makeKeyAndOrderFront:nil]; [self startInputUITimer];
     if (!wasVisible || !diagnosticTime) [self snapshotDiagnostics:monotonicSeconds() received:testView.received];
     [self poll:nil];
 }
@@ -1234,9 +1447,10 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (void)windowWillClose:(NSNotification *)n {
     [self stopMeter]; [curvePopover close]; [diagnosticPopover close]; [self popoverDidClose:n];
+    [inputUITimer invalidate]; inputUITimer=repeatTimer(self,@selector(inputUITick:),.25,.05);
 }
-- (void)windowDidMiniaturize:(NSNotification *)n { (void)n; [self stopMeter]; }
-- (void)windowDidDeminiaturize:(NSNotification *)n { (void)n; [self refreshStatus]; }
+- (void)windowDidMiniaturize:(NSNotification *)n { (void)n; [self stopMeter]; [self startInputUITimer]; }
+- (void)windowDidDeminiaturize:(NSNotification *)n { (void)n; [self startInputUITimer]; [self refreshStatus]; }
 - (void)makeMenu {
     statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSImage *img=[NSImage imageWithSystemSymbolName:@"pencil.tip" accessibilityDescription:@"MiniPen"];
@@ -1257,7 +1471,7 @@ static const int64_t PenDeviceID=0x377056a;
     // Only our own AppKit receiver: disable mouse-event merging for the diagnostic canvas.
     [NSEvent setMouseCoalescingEnabled:NO];
     permissionPost=CGPreflightPostEventAccess(); permissionListen=CGPreflightListenEventAccess();
-    eventSource=CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    input=[[PenInputEngine alloc] init]; [input start];
     [self makeWindow]; [self makeMenu]; [self syncControls]; [self refreshScreens];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screensChanged:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
     [self startHID];
@@ -1266,11 +1480,19 @@ static const int64_t PenDeviceID=0x377056a;
 }
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag { (void)app; (void)flag; [self showSettings:nil]; return YES; }
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender { (void)sender; return NO; }
-- (void)applicationWillTerminate:(NSNotification *)n { (void)n; [permissionTimer invalidate]; [uiTimer invalidate]; [self stopHID]; [self stopMeter]; if(eventSource) CFRelease(eventSource); [NSNotificationCenter.defaultCenter removeObserver:self]; }
+- (void)applicationWillTerminate:(NSNotification *)n { (void)n; [permissionTimer invalidate]; [uiTimer invalidate]; [inputUITimer invalidate]; [input shutdown]; [self stopMeter]; [NSNotificationCenter.defaultCenter removeObserver:self]; }
 @end
 
-int main(void) {
+int main(int argc,const char *argv[]) {
     @autoreleasepool {
+        if (argc>1 && strcmp(argv[1],"--test-input")==0) {
+            PenInputEngine *engine=[[PenInputEngine alloc] init];
+            [engine start];
+            BOOL ok=[engine selfTest];
+            [engine shutdown];
+            if (!ok) { fputs("Input worker regression failed\n",stderr); return 1; }
+            puts("Input worker and timer regression passed"); return 0;
+        }
         NSApplication *app=NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         __attribute__((objc_precise_lifetime)) MiniPen *delegate=[[MiniPen alloc] init]; app.delegate=delegate;

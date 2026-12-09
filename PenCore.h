@@ -216,6 +216,17 @@ static inline unsigned pen_segment_steps(PenPoint a, PenPoint b, PenPoint c,
 }
 /* Fixed FIFO: no heap allocation, bounded pending motion. */
 enum { PEN_QUEUE_CAPACITY=6 };
+/* Skip only extra interpolation points when the motion queue is late.
+ * Raw sample endpoints and button transitions are never discarded. */
+static inline unsigned pen_adaptive_steps(unsigned steps,unsigned queued,double age) {
+    if (queued>=4 || age>.008) return 1;
+    if (queued>=2 || age>.004) return steps>2?2:steps;
+    return steps;
+}
+static inline unsigned pen_drain_budget(unsigned queued,double age) {
+    if (age>.006 || queued>=5) return queued;
+    return queued>=3?2:1;
+}
 typedef struct { PenSample sample; PenPoint point; } PenMotion;
 typedef struct { PenMotion samples[PEN_QUEUE_CAPACITY]; unsigned head,count; } PenQueue;
 static inline bool pen_queue_push(PenQueue *q, PenMotion p) {
