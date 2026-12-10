@@ -497,7 +497,12 @@ static const int64_t PenDeviceID=0x377056a;
         CGEventSetIntegerValueField(e,kCGMouseEventClickState,clickCount);
     }
     if (type==kCGEventLeftMouseDragged || type==kCGEventMouseMoved) {
-        CGEventSetFlags(e,CGEventGetFlags(e)|kCGEventFlagMaskNonCoalesced);
+        // Hover carries only the latest cursor location. Let Quartz merge it
+        // when a consumer stalls, while retaining every posted stroke point.
+        if (type==kCGEventLeftMouseDragged)
+            CGEventSetFlags(e,CGEventGetFlags(e)|kCGEventFlagMaskNonCoalesced);
+        else
+            CGEventSetFlags(e,CGEventGetFlags(e)&~kCGEventFlagMaskNonCoalesced);
         if (postedPointValid) setMouseDelta(e,point,postedPoint);
     }
     // Preserve monotonic event order even when multiple points share a tick.
@@ -581,6 +586,10 @@ static const int64_t PenDeviceID=0x377056a;
     steps=pen_adaptive_steps(steps,motionQueue.count,queueSince>0?monotonicSeconds()-queueSince:0);
     double inv=1.0/steps;
     for (unsigned i=1;i<=steps;i++) {
+        // A slow event post can exhaust the latency budget even in direct
+        // delivery mode, where the motion queue stays empty. Skip remaining
+        // interpolants in that case, always emitting the hardware segment end.
+        if (i<steps && monotonicSeconds()-reportTime>.008) i=steps;
         PenSample sample=i==steps?seg.end:pen_segment_at(seg,i*inv);
         lastPoint=[self pointForSample:sample];
         [self send:kCGEventLeftMouseDragged point:lastPoint sample:sample];
