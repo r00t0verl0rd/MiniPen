@@ -306,6 +306,7 @@ static NSTimer *inputTimer(id target, SEL action,double interval,double toleranc
     BOOL postedPointValid;
     CGEventTimestamp postedTimestamp;
     double smoothing,lastPacket,reportTime,queueSince,maxReportTime,maxQueueDelay;
+    double deliveryPressureUntil;
     CGRect targetBounds;
     int32_t hidFailure;
     PenBattery battery;
@@ -515,7 +516,12 @@ static const int64_t PenDeviceID=0x377056a;
         CGEventSetDoubleValueField(e,kCGTabletEventPointPressure,value);
         CGEventSetDoubleValueField(e,kCGMouseEventPressure,value);
     }
+    double postBegan=monotonicSeconds();
     CGEventPost(sessionDelivery?kCGSessionEventTap:kCGHIDEventTap,e); CFRelease(e);
+    double postEnded=monotonicSeconds();
+    // WindowServer can stall briefly when screen capture starts or stops.
+    // Avoid amplifying a slow post into a burst of interpolated events.
+    if (postEnded-postBegan>.002) deliveryPressureUntil=postEnded+.100;
     postedPoint=point; postedPointValid=YES;
     if (type==kCGEventLeftMouseDragged) ++sentCount;
 }
@@ -579,8 +585,13 @@ static const int64_t PenDeviceID=0x377056a;
     PenPoint c={seg.end.x*sx,seg.end.y*sy};
     unsigned steps=pen_segment_steps(a,b,c,seg,nativePressure,smoother.strength);
     steps=pen_adaptive_steps(steps,motionQueue.count,queueSince>0?monotonicSeconds()-queueSince:0);
+    double began=monotonicSeconds();
+    if (began<deliveryPressureUntil || (reportTime>0 && began-reportTime>.004)) steps=1;
     double inv=1.0/steps;
     for (unsigned i=1;i<=steps;i++) {
+        // Recheck after each post: retain the segment endpoint even if delivery
+        // becomes slow mid-segment, but omit optional intermediate points.
+        if (i<steps && (monotonicSeconds()<deliveryPressureUntil || monotonicSeconds()-began>.004)) i=steps;
         PenSample sample=i==steps?seg.end:pen_segment_at(seg,i*inv);
         lastPoint=[self pointForSample:sample];
         [self send:kCGEventLeftMouseDragged point:lastPoint sample:sample];
